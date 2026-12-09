@@ -4,10 +4,12 @@
 #include <bluetoothapis.h>
 #include <netfw.h>
 #include <objbase.h>
+#include <oleauto.h>
 #include <roapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <winstring.h>
 #include <wlanapi.h>
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
@@ -179,11 +181,23 @@ bool CheckOrCreateFirewallRule(int port, bool create_if_missing) {
     return false;
   }
 
-  HString rule_name;
-  rule_name.Set(L"NoCapSender Local Peer Transport");
+  struct ScopedBstr {
+    explicit ScopedBstr(const wchar_t* text) : value(SysAllocString(text)) {}
+    ~ScopedBstr() {
+      if (value != nullptr) {
+        SysFreeString(value);
+      }
+    }
+    ScopedBstr(const ScopedBstr&) = delete;
+    ScopedBstr& operator=(const ScopedBstr&) = delete;
+    BSTR get() const { return value; }
+    BSTR value = nullptr;
+  };
+
+  ScopedBstr rule_name(L"NoCapSender Local Peer Transport");
 
   ComPtr<INetFwRule> existing;
-  hr = rules->Item(rule_name.Get(), &existing);
+  hr = rules->Item(rule_name.get(), &existing);
   if (SUCCEEDED(hr) && existing) {
     return true;
   }
@@ -201,16 +215,14 @@ bool CheckOrCreateFirewallRule(int port, bool create_if_missing) {
     return false;
   }
 
-  HString app_path;
-  app_path.Set(exe_path);
-  HString port_str;
-  std::wstring port_w = std::to_wstring(port);
-  port_str.Set(port_w.c_str());
+  ScopedBstr app_path(exe_path);
+  const std::wstring port_w = std::to_wstring(port);
+  ScopedBstr port_str(port_w.c_str());
 
-  new_rule->put_Name(rule_name.Get());
-  new_rule->put_ApplicationName(app_path.Get());
+  new_rule->put_Name(rule_name.get());
+  new_rule->put_ApplicationName(app_path.get());
   new_rule->put_Protocol(NET_FW_IP_PROTOCOL_TCP);
-  new_rule->put_LocalPorts(port_str.Get());
+  new_rule->put_LocalPorts(port_str.get());
   new_rule->put_Direction(NET_FW_RULE_DIR_IN);
   new_rule->put_Action(NET_FW_ACTION_ALLOW);
   new_rule->put_Profiles(NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC);
@@ -405,6 +417,43 @@ bool PlatformBridge::RequestRadiosAndPermissions(bool open_panels) {
   return wifi_enabled;
 }
 
+namespace {
+
+bool CreateTetheringManagerFromActiveProfile(
+    ComPtr<ABI::Windows::Networking::NetworkOperators::
+               INetworkOperatorTetheringManager>* out_manager) {
+  ComPtr<ABI::Windows::Networking::Connectivity::INetworkInformationStatics>
+      net_info;
+  ComPtr<ABI::Windows::Networking::NetworkOperators::
+             INetworkOperatorTetheringManagerStatics2>
+      tether_statics;
+  if (FAILED(RoGetActivationFactory(
+          HStringReference(
+              RuntimeClass_Windows_Networking_Connectivity_NetworkInformation)
+              .Get(),
+          IID_PPV_ARGS(&net_info))) ||
+      !net_info ||
+      FAILED(RoGetActivationFactory(
+          HStringReference(
+              RuntimeClass_Windows_Networking_NetworkOperators_NetworkOperatorTetheringManager)
+              .Get(),
+          IID_PPV_ARGS(&tether_statics))) ||
+      !tether_statics) {
+    return false;
+  }
+
+  ComPtr<ABI::Windows::Networking::Connectivity::IConnectionProfile> profile;
+  if (FAILED(net_info->GetInternetConnectionProfile(&profile)) || !profile) {
+    return false;
+  }
+
+  return SUCCEEDED(tether_statics->CreateFromConnectionProfile(
+             profile.Get(), out_manager->GetAddressOf())) &&
+         (*out_manager != nullptr);
+}
+
+}  // namespace
+
 flutter::EncodableMap PlatformBridge::StartMobileHotspot(
     bool prefer_5ghz, const std::string& ssid, const std::string& passphrase) {
   bool wifi_enabled = false;
@@ -420,82 +469,59 @@ flutter::EncodableMap PlatformBridge::StartMobileHotspot(
   // Attempt WinRT NetworkOperatorTetheringManager configuration on Windows 10/11.
   // Never overwrite or take ownership of an already-active Windows Mobile Hotspot
   // so existing Internet Sharing stays completely uninterrupted.
-  ComPtr<ABI::Windows::Networking::Connectivity::INetworkInformationStatics>
-      net_info;
   ComPtr<ABI::Windows::Networking::NetworkOperators::
-             INetworkOperatorTetheringManagerStatics>
-      tether_statics;
-  if (SUCCEEDED(RoGetActivationFactory(
-          HStringReference(
-              RuntimeClass_Windows_Networking_Connectivity_NetworkInformation)
-              .Get(),
-          IID_PPV_ARGS(&net_info))) &&
-      SUCCEEDED(RoGetActivationFactory(
-          HStringReference(
-              RuntimeClass_Windows_Networking_NetworkOperators_NetworkOperatorTetheringManager)
-              .Get(),
-          IID_PPV_ARGS(&tether_statics)))) {
-    ComPtr<ABI::Windows::Networking::Connectivity::IConnectionProfile> profile;
-    if (SUCCEEDED(net_info->GetInternetConnectionProfile(&profile)) &&
-        profile) {
-      ComPtr<ABI::Windows::Networking::NetworkOperators::
-                 INetworkOperatorTetheringManager>
-          manager;
-      if (SUCCEEDED(tether_statics->CreateFromConnectionProfile(profile.Get(),
-                                                                &manager)) &&
-          manager) {
-        ABI::Windows::Networking::NetworkOperators::TetheringOperationalState
-            op_state = ABI::Windows::Networking::NetworkOperators::
-                TetheringOperationalState_Unknown;
-        manager->get_TetheringOperationalState(&op_state);
+             INetworkOperatorTetheringManager>
+      manager;
+  if (CreateTetheringManagerFromActiveProfile(&manager)) {
+    ABI::Windows::Networking::NetworkOperators::TetheringOperationalState
+        op_state = ABI::Windows::Networking::NetworkOperators::
+            TetheringOperationalState_Unknown;
+    manager->get_TetheringOperationalState(&op_state);
 
-        if (op_state == ABI::Windows::Networking::NetworkOperators::
-                            TetheringOperationalState_On) {
-          ComPtr<ABI::Windows::Networking::NetworkOperators::
-                     INetworkOperatorTetheringAccessPointConfiguration>
-              existing_cfg;
-          if (SUCCEEDED(manager->GetCurrentAccessPointConfiguration(
-                  &existing_cfg)) &&
-              existing_cfg) {
-            HString raw_ssid;
-            HString raw_pass;
-            if (SUCCEEDED(existing_cfg->get_Ssid(raw_ssid.GetAddressOf())) &&
-                raw_ssid.IsValid()) {
-              unsigned int len = 0;
-              const wchar_t* buf = raw_ssid.GetRawBuffer(&len);
-              const std::string cur_ssid = WideToUtf8(buf, static_cast<int>(len));
-              if (!cur_ssid.empty()) effective_ssid = cur_ssid;
-            }
-            if (SUCCEEDED(
-                    existing_cfg->get_Passphrase(raw_pass.GetAddressOf())) &&
-                raw_pass.IsValid()) {
-              unsigned int len = 0;
-              const wchar_t* buf = raw_pass.GetRawBuffer(&len);
-              const std::string cur_pass = WideToUtf8(buf, static_cast<int>(len));
-              if (!cur_pass.empty()) effective_pass = cur_pass;
-            }
-          }
-        } else {
-          ComPtr<ABI::Windows::Networking::NetworkOperators::
-                     INetworkOperatorTetheringAccessPointConfiguration>
-              config;
-          if (SUCCEEDED(manager->GetCurrentAccessPointConfiguration(&config)) &&
-              config) {
-            const std::wstring w_ssid = Utf8ToWide(effective_ssid);
-            const std::wstring w_pass = Utf8ToWide(effective_pass);
-            config->put_Ssid(HStringReference(w_ssid.c_str()).Get());
-            config->put_Passphrase(HStringReference(w_pass.c_str()).Get());
-            ComPtr<ABI::Windows::Foundation::IAsyncAction> cfg_op;
-            manager->ConfigureAccessPointAsync(config.Get(), &cfg_op);
-          }
-          ComPtr<ABI::Windows::Foundation::IAsyncOperation<
-              ABI::Windows::Networking::NetworkOperators::
-                  NetworkOperatorTetheringOperationResult*>>
-              start_op;
-          manager->StartTetheringAsync(&start_op);
-          hotspot_active_ = true;
+    if (op_state == ABI::Windows::Networking::NetworkOperators::
+                        TetheringOperationalState_On) {
+      ComPtr<ABI::Windows::Networking::NetworkOperators::
+                 INetworkOperatorTetheringAccessPointConfiguration>
+          existing_cfg;
+      if (SUCCEEDED(
+              manager->GetCurrentAccessPointConfiguration(&existing_cfg)) &&
+          existing_cfg) {
+        HString raw_ssid;
+        HString raw_pass;
+        if (SUCCEEDED(existing_cfg->get_Ssid(raw_ssid.GetAddressOf())) &&
+            raw_ssid.IsValid()) {
+          UINT32 len = 0;
+          const wchar_t* buf = WindowsGetStringRawBuffer(raw_ssid.Get(), &len);
+          const std::string cur_ssid = WideToUtf8(buf, static_cast<int>(len));
+          if (!cur_ssid.empty()) effective_ssid = cur_ssid;
+        }
+        if (SUCCEEDED(existing_cfg->get_Passphrase(raw_pass.GetAddressOf())) &&
+            raw_pass.IsValid()) {
+          UINT32 len = 0;
+          const wchar_t* buf = WindowsGetStringRawBuffer(raw_pass.Get(), &len);
+          const std::string cur_pass = WideToUtf8(buf, static_cast<int>(len));
+          if (!cur_pass.empty()) effective_pass = cur_pass;
         }
       }
+    } else {
+      ComPtr<ABI::Windows::Networking::NetworkOperators::
+                 INetworkOperatorTetheringAccessPointConfiguration>
+          config;
+      if (SUCCEEDED(manager->GetCurrentAccessPointConfiguration(&config)) &&
+          config) {
+        const std::wstring w_ssid = Utf8ToWide(effective_ssid);
+        const std::wstring w_pass = Utf8ToWide(effective_pass);
+        config->put_Ssid(HStringReference(w_ssid.c_str()).Get());
+        config->put_Passphrase(HStringReference(w_pass.c_str()).Get());
+        ComPtr<ABI::Windows::Foundation::IAsyncAction> cfg_op;
+        manager->ConfigureAccessPointAsync(config.Get(), &cfg_op);
+      }
+      ComPtr<ABI::Windows::Foundation::IAsyncOperation<
+          ABI::Windows::Networking::NetworkOperators::
+              NetworkOperatorTetheringOperationResult*>>
+          start_op;
+      manager->StartTetheringAsync(&start_op);
+      hotspot_active_ = true;
     }
   }
 
@@ -513,37 +539,15 @@ flutter::EncodableMap PlatformBridge::StartMobileHotspot(
 void PlatformBridge::StopMobileHotspot() {
   if (!hotspot_active_) return;
   hotspot_active_ = false;
-  ComPtr<ABI::Windows::Networking::Connectivity::INetworkInformationStatics>
-      net_info;
   ComPtr<ABI::Windows::Networking::NetworkOperators::
-             INetworkOperatorTetheringManagerStatics>
-      tether_statics;
-  if (SUCCEEDED(RoGetActivationFactory(
-          HStringReference(
-              RuntimeClass_Windows_Networking_Connectivity_NetworkInformation)
-              .Get(),
-          IID_PPV_ARGS(&net_info))) &&
-      SUCCEEDED(RoGetActivationFactory(
-          HStringReference(
-              RuntimeClass_Windows_Networking_NetworkOperators_NetworkOperatorTetheringManager)
-              .Get(),
-          IID_PPV_ARGS(&tether_statics)))) {
-    ComPtr<ABI::Windows::Networking::Connectivity::IConnectionProfile> profile;
-    if (SUCCEEDED(net_info->GetInternetConnectionProfile(&profile)) &&
-        profile) {
-      ComPtr<ABI::Windows::Networking::NetworkOperators::
-                 INetworkOperatorTetheringManager>
-          manager;
-      if (SUCCEEDED(tether_statics->CreateFromConnectionProfile(profile.Get(),
-                                                                &manager)) &&
-          manager) {
-        ComPtr<ABI::Windows::Foundation::IAsyncOperation<
-            ABI::Windows::Networking::NetworkOperators::
-                NetworkOperatorTetheringOperationResult*>>
-            stop_op;
-        manager->StopTetheringAsync(&stop_op);
-      }
-    }
+             INetworkOperatorTetheringManager>
+      manager;
+  if (CreateTetheringManagerFromActiveProfile(&manager)) {
+    ComPtr<ABI::Windows::Foundation::IAsyncOperation<
+        ABI::Windows::Networking::NetworkOperators::
+            NetworkOperatorTetheringOperationResult*>>
+        stop_op;
+    manager->StopTetheringAsync(&stop_op);
   }
 }
 

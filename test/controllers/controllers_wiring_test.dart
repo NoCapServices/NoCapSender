@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -70,6 +71,8 @@ void main() {
       deviceId: 'win-rx',
       deviceName: 'Windows-Receiver',
       localPlatform: DevicePlatform.windows,
+      enableLanDiscoverySocket: false,
+      defaultListenPort: 0,
     );
     await receiverEngine.initialize();
 
@@ -80,6 +83,8 @@ void main() {
       deviceId: 'android-tx',
       deviceName: 'Android-Sender',
       localPlatform: DevicePlatform.android,
+      enableLanDiscoverySocket: false,
+      defaultListenPort: 0,
     );
     await senderEngine.initialize();
 
@@ -127,8 +132,15 @@ void main() {
       }
     });
 
+    final rxDoneCompleter = Completer<void>();
+    rxHistory.addListener(() {
+      if (rxHistory.entries.isNotEmpty && !rxDoneCompleter.isCompleted) {
+        rxDoneCompleter.complete();
+      }
+    });
+
     await txCtrl.sendFiles('Windows-Receiver');
-    await Future<void>.delayed(const Duration(milliseconds: 250));
+    await rxDoneCompleter.future.timeout(const Duration(seconds: 10));
 
     expect(txHistory.entries.length, 1);
     expect(txHistory.entries.first.status, TransferStatus.completed);
@@ -158,6 +170,7 @@ void main() {
       deviceId: 'win-sendto-test',
       deviceName: 'Windows-Host',
       enableLanDiscoverySocket: false,
+      defaultListenPort: 0,
     );
     await engine.initialize();
 

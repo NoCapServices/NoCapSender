@@ -26,6 +26,7 @@ NoCapSenderEngine _createTestEngine(TargetPlatform platform) {
     deviceId: 'test-${platform.name}',
     deviceName: platform == TargetPlatform.android ? 'Pixel-Test' : 'PC-Test',
     enableLanDiscoverySocket: false,
+    defaultListenPort: 0,
   );
 }
 
@@ -338,6 +339,7 @@ void main() {
           deviceId: 'test-win-cli',
           deviceName: 'PC-CLI-Test',
           enableLanDiscoverySocket: false,
+          defaultListenPort: 0,
         );
 
         await tester.runAsync(() => engine.initialize());
@@ -406,6 +408,7 @@ void main() {
           deviceId: 'test-android-share',
           deviceName: 'Pixel-Share-Test',
           enableLanDiscoverySocket: false,
+          defaultListenPort: 0,
         );
 
         await tester.runAsync(() => engine.initialize());

@@ -298,6 +298,7 @@ class ConnectionManager {
     required this._platformBridge,
     required this._qrPairingService,
     HandshakeRateLimiter? rateLimiter,
+    this.defaultPort = 48290,
   }) : _handshake = SessionHandshake(
          identityStore: identityStore,
          rateLimiter: rateLimiter,
@@ -306,6 +307,7 @@ class ConnectionManager {
   final PlatformBridge _platformBridge;
   final QrPairingService _qrPairingService;
   final SessionHandshake _handshake;
+  final int defaultPort;
 
   final StreamController<ConnectionStatusEvent> _statusController =
       StreamController<ConnectionStatusEvent>.broadcast();
@@ -313,27 +315,32 @@ class ConnectionManager {
   final Map<String, VerifiedSession> _activeSessions =
       <String, VerifiedSession>{};
   ServerSocket? _serverSocket;
+  void Function(VerifiedSession session)? _onVerifiedSession;
 
   Stream<ConnectionStatusEvent> get statusStream => _statusController.stream;
   int? get listeningPort => _serverSocket?.port;
 
   /// Starts local TCP listener for incoming encrypted connections.
   Future<int> startServer({
-    int port = 48290,
+    int? port,
     InternetAddress? bindAddress,
     void Function(VerifiedSession session)? onVerifiedSession,
   }) async {
+    if (onVerifiedSession != null) {
+      _onVerifiedSession = onVerifiedSession;
+    }
     if (_serverSocket != null) return _serverSocket!.port;
-    await _platformBridge.ensureFirewallRule(port: port);
+    final bindPort = port ?? defaultPort;
+    await _platformBridge.ensureFirewallRule(port: bindPort);
 
     final server = await ServerSocket.bind(
       bindAddress ?? InternetAddress.anyIPv4,
-      port,
-      shared: true,
+      bindPort,
+      shared: bindPort != 0,
     );
     _serverSocket = server;
     server.listen((socket) {
-      unawaited(_handleIncomingSocket(socket, onVerifiedSession));
+      unawaited(_handleIncomingSocket(socket, _onVerifiedSession));
     });
     return server.port;
   }

@@ -31,6 +31,7 @@ class NoCapSenderEngine {
     String deviceName = 'NoCapSender',
     DevicePlatform localPlatform = DevicePlatform.windows,
     bool enableLanDiscoverySocket = true,
+    int defaultListenPort = 48290,
   }) {
     final identityStore = IdentityKeyStore(storage: keyStorage);
     final trustedPeers = TrustedPeerRegistry();
@@ -54,6 +55,7 @@ class NoCapSenderEngine {
       platformBridge: bridge,
       qrPairingService: qrPairing,
       rateLimiter: rateLimiter,
+      defaultPort: defaultListenPort,
     );
     final transferEngine = TransferEngine(trustEngine: trustEngine);
     final textBridge = TextBridgeEngine(platformBridge: bridge);

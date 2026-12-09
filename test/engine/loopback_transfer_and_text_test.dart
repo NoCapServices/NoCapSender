@@ -103,6 +103,7 @@ void main() {
         deviceId: 'win-host',
         deviceName: 'Windows-PC',
         localPlatform: DevicePlatform.windows,
+        enableLanDiscoverySocket: false,
       );
       final senderEngine = NoCapSenderEngine.create(
         keyStorage: InMemoryKeyStorageBackend(),
@@ -110,6 +111,7 @@ void main() {
         deviceId: 'android-sender',
         deviceName: 'Pixel-Phone',
         localPlatform: DevicePlatform.android,
+        enableLanDiscoverySocket: false,
       );
       await receiverEngine.initialize();
       await senderEngine.initialize();
@@ -178,7 +180,11 @@ void main() {
       // 2. Stream encrypted live & block text -> Windows SendInput mock
       await senderEngine.textBridge.sendLiveKeystroke(session, 'Hi');
       await senderEngine.textBridge.sendBlockText(session, ' from Android\n');
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (winBridge.injectedTexts.length < 2 &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
 
       expect(winBridge.injectedTexts, <String>['Hi', ' from Android\n']);
 

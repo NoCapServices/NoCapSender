@@ -35,18 +35,22 @@ class TextBridgeEngine {
 
   /// Listens for encrypted liveText / blockText frames from any peer device.
   StreamSubscription<DecryptedFrame> attachReceiver(VerifiedSession session) {
-    return session.incomingFrames.listen((frame) async {
-      if (frame.type == FrameType.liveText) {
-        final text = utf8.decode(frame.payload);
-        _receivedTextController.add(text);
-        _receivedEventsController.add((text: text, isFinalBlock: false));
-        await _platformBridge.injectKeystrokes(text: text, isFinalBlock: false);
-      } else if (frame.type == FrameType.blockText) {
-        final text = utf8.decode(frame.payload);
-        _receivedTextController.add(text);
-        _receivedEventsController.add((text: text, isFinalBlock: true));
-        await _platformBridge.injectKeystrokes(text: text, isFinalBlock: true);
+    var chain = Future<void>.value();
+    return session.incomingFrames.listen((frame) {
+      if (frame.type != FrameType.liveText &&
+          frame.type != FrameType.blockText) {
+        return;
       }
+      chain = chain.then((_) async {
+        final isFinal = frame.type == FrameType.blockText;
+        final text = utf8.decode(frame.payload);
+        _receivedTextController.add(text);
+        _receivedEventsController.add((text: text, isFinalBlock: isFinal));
+        await _platformBridge.injectKeystrokes(
+          text: text,
+          isFinalBlock: isFinal,
+        );
+      });
     });
   }
 

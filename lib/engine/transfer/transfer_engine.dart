@@ -268,6 +268,9 @@ class TransferEngine {
     final hashSinks = <int, HashSink>{};
     final savedFiles = <File>[];
     final sw = Stopwatch();
+    var frameQueue = Future<void>.value();
+    Completer<bool>? pendingApprovalCompleter;
+    String? pendingApprovalTxId;
 
     Future<void> cleanupOpenWriters({required bool deletePartial}) async {
       for (final entry in openWriters.entries) {
@@ -282,7 +285,7 @@ class TransferEngine {
       openWriters.clear();
     }
 
-    return session.incomingFrames.listen((frame) async {
+    Future<void> handleFrame(DecryptedFrame frame) async {
       if (frame.type == FrameType.fileHeader) {
         final json =
             jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
@@ -310,6 +313,8 @@ class TransferEngine {
           accepted = true;
         } else if (eval.outcome == TrustOutcome.requireUserConfirmation) {
           final completer = Completer<bool>();
+          pendingApprovalCompleter = completer;
+          pendingApprovalTxId = txId;
           _incomingRequestController.add(
             IncomingTransferRequest(
               transferId: txId,
@@ -325,6 +330,8 @@ class TransferEngine {
             ),
           );
           accepted = await completer.future;
+          pendingApprovalCompleter = null;
+          pendingApprovalTxId = null;
         }
 
         await session.sendJson(FrameType.ack, <String, dynamic>{
@@ -479,6 +486,19 @@ class TransferEngine {
         );
         activeTxId = null;
       }
+    }
+
+    return session.incomingFrames.listen((frame) {
+      if (frame.type == FrameType.cancel &&
+          pendingApprovalCompleter != null &&
+          !pendingApprovalCompleter!.isCompleted) {
+        final json =
+            jsonDecode(utf8.decode(frame.payload)) as Map<String, dynamic>;
+        if (json['transferId'] == pendingApprovalTxId) {
+          pendingApprovalCompleter!.complete(false);
+        }
+      }
+      frameQueue = frameQueue.then((_) => handleFrame(frame));
     });
   }
 
