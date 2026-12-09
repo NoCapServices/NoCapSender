@@ -1,0 +1,35 @@
+name: nocapsender
+description: "NoCapSender — Fast, simple cross-platform Windows & Android sharing UI."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.2
+
+dependencies:
+  cryptography: ^2.7.0
+  cryptography_flutter: ^2.3.2
+  desktop_drop: ^0.5.0
+  file_picker: ^11.0.3
+  flutter:
+    sdk: flutter
+  flutter_secure_storage: ^9.2.4
+  lucide_icons_flutter: ^4.0.5
+  material_ui: ^1.1.0
+  pasteboard: ^0.6.2
+  path: ^1.9.1
+  path_provider: ^2.1.6
+  provider: ^6.1.2
+  qr_flutter: ^4.1.0
+  shared_preferences: ^2.5.6
+  window_manager: ^0.5.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/app_logo.png

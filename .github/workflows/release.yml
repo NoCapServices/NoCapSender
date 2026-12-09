@@ -1,0 +1,124 @@
+name: NoCapSender Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (.exe ZIP)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Static analysis & tests
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build Windows Release
+        run: flutter build windows --release
+
+      - name: Package Windows Release ZIP
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.0.0" }
+          $releaseDir = "build\windows\x64\runner\Release"
+          if (-not (Test-Path "$releaseDir\NoCapSender.exe")) {
+            throw "Expected NoCapSender.exe not found in $releaseDir"
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $zipPath = "dist\NoCapSender-$tag-Windows-x64.zip"
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
+          Write-Host "Packaged $zipPath"
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/NoCapSender-*-Windows-x64.zip
+
+  build-android:
+    name: Build Android Release (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Static analysis & tests
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build Android Release APK
+        run: flutter build apk --release
+
+      - name: Prepare named APK artifact
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-v1.0.0}"
+          if [[ "$TAG" != v* ]]; then TAG="v1.0.0"; fi
+          mkdir -p dist
+          NAMED_APK="build/app/outputs/flutter-apk/NoCapSender-${TAG}-release.apk"
+          if [ -f "$NAMED_APK" ]; then
+            cp "$NAMED_APK" "dist/NoCapSender-${TAG}-release.apk"
+          else
+            cp "build/app/outputs/flutter-apk/app-release.apk" "dist/NoCapSender-${TAG}-release.apk"
+          fi
+          ls -lh dist/
+
+      - name: Upload Android Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: dist/NoCapSender-*-release.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/NoCapSender-*-Windows-x64.zip
+            release-assets/NoCapSender-*-release.apk
