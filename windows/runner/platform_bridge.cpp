@@ -167,6 +167,56 @@ bool QueryBluetoothRadioEnabled() {
   return false;
 }
 
+bool EnsureSingleFirewallRule(INetFwRules* rules, const wchar_t* exe_path,
+                              const wchar_t* name, LONG protocol,
+                              const wchar_t* port_str_raw,
+                              bool create_if_missing) {
+  struct ScopedBstr {
+    explicit ScopedBstr(const wchar_t* text) : value(SysAllocString(text)) {}
+    ~ScopedBstr() {
+      if (value != nullptr) {
+        SysFreeString(value);
+      }
+    }
+    ScopedBstr(const ScopedBstr&) = delete;
+    ScopedBstr& operator=(const ScopedBstr&) = delete;
+    BSTR get() const { return value; }
+    BSTR value = nullptr;
+  };
+
+  ScopedBstr rule_name(name);
+  ComPtr<INetFwRule> existing;
+  HRESULT hr = rules->Item(rule_name.get(), &existing);
+  if (SUCCEEDED(hr) && existing) {
+    return true;
+  }
+  if (!create_if_missing) {
+    return false;
+  }
+
+  ComPtr<INetFwRule> new_rule;
+  hr = CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_ALL,
+                        IID_PPV_ARGS(&new_rule));
+  if (FAILED(hr) || !new_rule) {
+    return false;
+  }
+
+  ScopedBstr app_path(exe_path);
+  ScopedBstr port_str(port_str_raw);
+
+  new_rule->put_Name(rule_name.get());
+  new_rule->put_ApplicationName(app_path.get());
+  new_rule->put_Protocol(protocol);
+  new_rule->put_LocalPorts(port_str.get());
+  new_rule->put_Direction(NET_FW_RULE_DIR_IN);
+  new_rule->put_Action(NET_FW_ACTION_ALLOW);
+  new_rule->put_Profiles(NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC);
+  new_rule->put_Enabled(VARIANT_TRUE);
+
+  hr = rules->Add(new_rule.Get());
+  return SUCCEEDED(hr);
+}
+
 bool CheckOrCreateFirewallRule(int port, bool create_if_missing) {
   ComPtr<INetFwPolicy2> policy;
   HRESULT hr = CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_ALL,
@@ -181,55 +231,17 @@ bool CheckOrCreateFirewallRule(int port, bool create_if_missing) {
     return false;
   }
 
-  struct ScopedBstr {
-    explicit ScopedBstr(const wchar_t* text) : value(SysAllocString(text)) {}
-    ~ScopedBstr() {
-      if (value != nullptr) {
-        SysFreeString(value);
-      }
-    }
-    ScopedBstr(const ScopedBstr&) = delete;
-    ScopedBstr& operator=(const ScopedBstr&) = delete;
-    BSTR get() const { return value; }
-    BSTR value = nullptr;
-  };
-
-  ScopedBstr rule_name(L"NoCapSender Local Peer Transport");
-
-  ComPtr<INetFwRule> existing;
-  hr = rules->Item(rule_name.get(), &existing);
-  if (SUCCEEDED(hr) && existing) {
-    return true;
-  }
-  if (!create_if_missing) {
-    return false;
-  }
-
   wchar_t exe_path[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  const std::wstring tcp_port = std::to_wstring(port);
 
-  ComPtr<INetFwRule> new_rule;
-  hr = CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_ALL,
-                        IID_PPV_ARGS(&new_rule));
-  if (FAILED(hr) || !new_rule) {
-    return false;
-  }
-
-  ScopedBstr app_path(exe_path);
-  const std::wstring port_w = std::to_wstring(port);
-  ScopedBstr port_str(port_w.c_str());
-
-  new_rule->put_Name(rule_name.get());
-  new_rule->put_ApplicationName(app_path.get());
-  new_rule->put_Protocol(NET_FW_IP_PROTOCOL_TCP);
-  new_rule->put_LocalPorts(port_str.get());
-  new_rule->put_Direction(NET_FW_RULE_DIR_IN);
-  new_rule->put_Action(NET_FW_ACTION_ALLOW);
-  new_rule->put_Profiles(NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC);
-  new_rule->put_Enabled(VARIANT_TRUE);
-
-  hr = rules->Add(new_rule.Get());
-  return SUCCEEDED(hr);
+  const bool tcp_ok = EnsureSingleFirewallRule(
+      rules.Get(), exe_path, L"NoCapSender Local Peer Transport",
+      NET_FW_IP_PROTOCOL_TCP, tcp_port.c_str(), create_if_missing);
+  const bool udp_ok = EnsureSingleFirewallRule(
+      rules.Get(), exe_path, L"NoCapSender Discovery UDP",
+      NET_FW_IP_PROTOCOL_UDP, L"48291", create_if_missing);
+  return tcp_ok && udp_ok;
 }
 
 void AppendUnicodeCharInputs(std::vector<INPUT>* inputs, wchar_t ch) {
@@ -357,6 +369,8 @@ void PlatformBridge::HandleMethodCall(
     result->Success(flutter::EncodableValue(reinterpret_cast<INT_PTR>(res) > 32));
   } else if (method == "getInitialSharedPayload") {
     result->Success(flutter::EncodableValue());
+  } else if (method == "setMulticastLock") {
+    result->Success();
   } else if (method == "isWindowsSendToInstalled") {
     result->Success(flutter::EncodableValue(IsWindowsSendToInstalled()));
   } else if (method == "setWindowsSendToEnabled") {
@@ -469,6 +483,7 @@ flutter::EncodableMap PlatformBridge::StartMobileHotspot(
   // Attempt WinRT NetworkOperatorTetheringManager configuration on Windows 10/11.
   // Never overwrite or take ownership of an already-active Windows Mobile Hotspot
   // so existing Internet Sharing stays completely uninterrupted.
+  bool hotspot_usable = false;
   ComPtr<ABI::Windows::Networking::NetworkOperators::
              INetworkOperatorTetheringManager>
       manager;
@@ -480,6 +495,7 @@ flutter::EncodableMap PlatformBridge::StartMobileHotspot(
 
     if (op_state == ABI::Windows::Networking::NetworkOperators::
                         TetheringOperationalState_On) {
+      hotspot_usable = true;
       ComPtr<ABI::Windows::Networking::NetworkOperators::
                  INetworkOperatorTetheringAccessPointConfiguration>
           existing_cfg;
@@ -520,9 +536,15 @@ flutter::EncodableMap PlatformBridge::StartMobileHotspot(
           ABI::Windows::Networking::NetworkOperators::
               NetworkOperatorTetheringOperationResult*>>
           start_op;
-      manager->StartTetheringAsync(&start_op);
-      hotspot_active_ = true;
+      if (SUCCEEDED(manager->StartTetheringAsync(&start_op)) && start_op) {
+        hotspot_active_ = true;
+        hotspot_usable = true;
+      }
     }
+  }
+
+  if (!hotspot_usable) {
+    return flutter::EncodableMap();
   }
 
   return flutter::EncodableMap{

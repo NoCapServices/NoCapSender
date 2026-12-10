@@ -1,17 +1,23 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nocapsender/controllers/navigation_controller.dart';
 import 'package:nocapsender/controllers/receive_controller.dart';
 import 'package:nocapsender/controllers/send_controller.dart';
 import 'package:nocapsender/domain/models/app_route.dart';
+import 'package:nocapsender/engine/nocapsender_engine.dart';
 import 'package:nocapsender/engine/pairing/qr_pairing_service.dart';
 import 'package:nocapsender/ui/theme/app_theme.dart';
 import 'package:nocapsender/ui/widgets/status_pill.dart';
 import 'package:pasteboard/pasteboard.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:zxing2/qrcode.dart' as zxing;
 
 /// Modal 3: Tabbed QR Show / Scan Modal wired directly to [QrPairingService].
 class QrPairingModal extends StatefulWidget {
@@ -35,6 +41,7 @@ class _QrPairingModalState extends State<QrPairingModal>
   late final TabController _tabController;
   final TextEditingController _qrInputController = TextEditingController();
   Timer? _countdownTimer;
+  StreamSubscription<String>? _qrScanSub;
 
   QrPairingPayload? _activePayload;
   int _secondsRemaining = 120;
@@ -50,12 +57,22 @@ class _QrPairingModalState extends State<QrPairingModal>
       vsync: this,
       initialIndex: widget.initialTab.clamp(0, 1),
     );
+    _qrScanSub = context
+        .read<NoCapSenderEngine>()
+        .platformBridge
+        .qrScanEvents
+        .listen((code) {
+          if (!mounted || _connecting) return;
+          _qrInputController.text = code;
+          unawaited(_connectWithQrPayload(code));
+        });
     unawaited(_generateQrSession());
   }
 
   @override
   void dispose() {
     _countdownTimer?.cancel();
+    unawaited(_qrScanSub?.cancel());
     _tabController.dispose();
     _qrInputController.dispose();
     super.dispose();
@@ -125,15 +142,63 @@ class _QrPairingModalState extends State<QrPairingModal>
   }
 
   Future<void> _pasteQrFromClipboard() async {
+    try {
+      final imageBytes = await Pasteboard.image;
+      if (imageBytes != null && imageBytes.isNotEmpty) {
+        final decoded = await _decodeQrFromImageBytes(imageBytes);
+        if (decoded != null && decoded.isNotEmpty) {
+          _qrInputController.text = decoded;
+          await _connectWithQrPayload(decoded);
+          return;
+        }
+      }
+    } catch (_) {}
+
     final clipText = await Pasteboard.text;
     if (clipText != null && clipText.trim().startsWith('nocapsender://')) {
       _qrInputController.text = clipText.trim();
       await _connectWithQrPayload(clipText.trim());
       return;
     }
+    if (!mounted) return;
     setState(() {
-      _errorMessage = 'No valid NoCapSender QR payload found in clipboard.';
+      _errorMessage =
+          'No valid NoCapSender QR image or payload found in clipboard.';
     });
+  }
+
+  Future<String?> _decodeQrFromImageBytes(Uint8List bytes) async {
+    final completer = Completer<ui.Image>();
+    ui.decodeImageFromList(bytes, completer.complete);
+    final image = await completer.future;
+    final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (byteData == null) return null;
+
+    final rgba = byteData.buffer.asUint8List();
+    final argb = Int32List(image.width * image.height);
+    for (var i = 0, p = 0; i < argb.length; i++, p += 4) {
+      final r = rgba[p];
+      final g = rgba[p + 1];
+      final b = rgba[p + 2];
+      final a = rgba[p + 3];
+      argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    final source = zxing.RGBLuminanceSource(image.width, image.height, argb);
+    final reader = zxing.QRCodeReader();
+    try {
+      return reader
+          .decode(zxing.BinaryBitmap(zxing.HybridBinarizer(source)))
+          .text;
+    } catch (_) {
+      try {
+        return reader
+            .decode(zxing.BinaryBitmap(zxing.HybridBinarizer(source.invert())))
+            .text;
+      } catch (_) {
+        return null;
+      }
+    }
   }
 
   @override
@@ -297,13 +362,31 @@ class _ShowQrTab extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 8),
-        TextButton.icon(
-          onPressed: onRegenerate,
-          icon: const Icon(LucideIcons.refreshCw, size: 15),
-          label: const Text('Refresh QR code'),
+        Wrap(
+          spacing: 6,
+          alignment: WrapAlignment.center,
+          children: [
+            TextButton.icon(
+              onPressed: onRegenerate,
+              icon: const Icon(LucideIcons.refreshCw, size: 15),
+              label: const Text('Refresh QR'),
+            ),
+            TextButton.icon(
+              onPressed: () {
+                Pasteboard.writeText(payload!.toQrString());
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Copied QR pairing code')),
+                );
+              },
+              icon: const Icon(LucideIcons.copy, size: 15),
+              label: const Text('Copy code'),
+            ),
+          ],
         ),
         Text(
-          'SSID: ${payload!.ssid} \u2022 Single-use Ed25519 verified token',
+          payload!.isLanDirect
+              ? 'IP: ${payload!.hostIp}:${payload!.port} \u2022 Keep both devices on the same Wi-Fi/Hotspot'
+              : 'SSID: ${payload!.ssid} \u2022 Single-use Ed25519 verified token',
           textAlign: TextAlign.center,
           style: textTheme.bodyMedium,
         ),
@@ -338,42 +421,56 @@ class _ScanQrTab extends StatelessWidget {
       mainAxisAlignment: MainAxisAlignment.center,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          height: 140,
-          decoration: BoxDecoration(
-            color: colors.canvas,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: colors.border),
-          ),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    isWindows ? LucideIcons.webcam : LucideIcons.camera,
-                    size: 30,
-                    color: colors.secondaryText,
+        ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: Container(
+            height: 175,
+            decoration: BoxDecoration(
+              color: colors.canvas,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colors.border),
+            ),
+            child: Stack(
+              fit: StackFit.expand,
+              alignment: Alignment.center,
+              children: [
+                if (!isWindows &&
+                    !kIsWeb &&
+                    defaultTargetPlatform == TargetPlatform.android)
+                  const AndroidView(
+                    viewType: 'com.nocapsender/qr_scanner',
+                    creationParamsCodec: StandardMessageCodec(),
+                    gestureRecognizers:
+                        <Factory<OneSequenceGestureRecognizer>>{},
+                  )
+                else
+                  Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          LucideIcons.scanLine,
+                          size: 30,
+                          color: colors.secondaryText,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Paste QR screenshot or code below',
+                          style: textTheme.titleMedium,
+                        ),
+                      ],
+                    ),
                   ),
-                  const SizedBox(height: 8),
-                  Text(
-                    isWindows
-                        ? 'Webcam / Clipboard QR scanner'
-                        : 'Camera QR scanner ready',
-                    style: textTheme.titleMedium,
+                Positioned(
+                  top: 10,
+                  right: 10,
+                  child: StatusPill(
+                    label: isWindows ? 'Clipboard Image' : 'Rear Camera',
+                    tone: StatusPillTone.neutral,
                   ),
-                ],
-              ),
-              Positioned(
-                top: 10,
-                right: 10,
-                child: StatusPill(
-                  label: isWindows ? 'Desktop Cam' : 'Rear Camera',
-                  tone: StatusPillTone.neutral,
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 12),

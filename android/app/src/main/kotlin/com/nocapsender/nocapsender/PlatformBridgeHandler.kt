@@ -57,6 +57,7 @@ class PlatformBridgeHandler(
         const val METHOD_CHANNEL = "com.nocapsender/platform"
         const val EVENT_CHANNEL = "com.nocapsender/platform_events"
         const val PERMISSION_REQUEST_CODE = 4829
+        const val CAMERA_PERMISSION_REQUEST_CODE = 4830
         private const val BLE_MANUFACTURER_ID = 0x4E43 // 'NC' for NoCapSender
     }
 
@@ -78,6 +79,7 @@ class PlatformBridgeHandler(
 
     private var eventSink: EventChannel.EventSink? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var cameraPermissionCallback: ((Boolean) -> Unit)? = null
 
     private var bleAdvertiser: BluetoothLeAdvertiser? = null
     private var advertiseCallback: AdvertiseCallback? = null
@@ -85,6 +87,7 @@ class PlatformBridgeHandler(
     private var scanCallback: ScanCallback? = null
 
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var boundNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var hasProcessNetworkBinding = false
     private var p2pChannel: WifiP2pManager.Channel? = null
@@ -103,6 +106,7 @@ class PlatformBridgeHandler(
         stopBleAdvertising()
         stopBleScanning()
         stopLocalHotspot()
+        setMulticastLock(false)
         disconnectWifiHotspot()
         stopWifiDirect()
         shareExecutor.shutdownNow()
@@ -191,7 +195,27 @@ class PlatformBridgeHandler(
             }
             "isWindowsSendToInstalled" -> result.success(false)
             "setWindowsSendToEnabled" -> result.success(false)
+            "setMulticastLock" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                setMulticastLock(enabled)
+                result.success(null)
+            }
             else -> result.notImplemented()
+        }
+    }
+
+    fun setCameraPermissionCallback(cb: ((Boolean) -> Unit)?) {
+        cameraPermissionCallback = cb
+    }
+
+    fun emitQrScanned(code: String) {
+        mainHandler.post {
+            eventSink?.success(
+                mapOf(
+                    "type" to "qrScanned",
+                    "code" to code,
+                ),
+            )
         }
     }
 
@@ -199,11 +223,21 @@ class PlatformBridgeHandler(
         requestCode: Int,
         grantResults: IntArray,
     ) {
+        if (requestCode == CAMERA_PERMISSION_REQUEST_CODE) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            cameraPermissionCallback?.invoke(granted)
+            return
+        }
         if (requestCode != PERMISSION_REQUEST_CODE) return
         val pending = pendingPermissionResult ?: return
         pendingPermissionResult = null
         val granted = grantResults.isNotEmpty() &&
             grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        if (openPanelsPendingOnPermission) {
+            openPanelsPendingOnPermission = false
+            openDisabledRadioPanels()
+        }
         pending.success(granted && hasAllRequiredPermissions())
     }
 
@@ -244,6 +278,19 @@ class PlatformBridgeHandler(
         }
     }
 
+    private var openPanelsPendingOnPermission = false
+
+    private fun openDisabledRadioPanels() {
+        if (!wifiManager.isWifiEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            activity.startActivity(Intent(Settings.Panel.ACTION_WIFI))
+        }
+        if (bluetoothAdapter != null && bluetoothAdapter?.isEnabled == false) {
+            @SuppressLint("MissingPermission")
+            val btIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+            activity.startActivity(btIntent)
+        }
+    }
+
     private fun handleRequestPermissionsAndRadios(
         openSystemPanels: Boolean,
         result: MethodChannel.Result,
@@ -253,6 +300,7 @@ class PlatformBridgeHandler(
                 PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
+            openPanelsPendingOnPermission = openSystemPanels
             pendingPermissionResult = result
             ActivityCompat.requestPermissions(
                 activity,
@@ -263,14 +311,7 @@ class PlatformBridgeHandler(
         }
 
         if (openSystemPanels) {
-            if (!wifiManager.isWifiEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                activity.startActivity(Intent(Settings.Panel.ACTION_WIFI))
-            }
-            if (bluetoothAdapter != null && bluetoothAdapter?.isEnabled == false) {
-                @SuppressLint("MissingPermission")
-                val btIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-                activity.startActivity(btIntent)
-            }
+            openDisabledRadioPanels()
         }
         result.success(wifiManager.isWifiEnabled)
     }
@@ -612,6 +653,24 @@ class PlatformBridgeHandler(
         val channel = p2pChannel ?: return
         try {
             manager.removeGroup(channel, null)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun setMulticastLock(enabled: Boolean) {
+        try {
+            if (enabled) {
+                val lock = multicastLock ?: wifiManager.createMulticastLock("NoCapSenderMulticast").apply {
+                    setReferenceCounted(false)
+                }.also { multicastLock = it }
+                if (!lock.isHeld) {
+                    lock.acquire()
+                }
+            } else {
+                multicastLock?.let {
+                    if (it.isHeld) it.release()
+                }
+            }
         } catch (_: Throwable) {
         }
     }

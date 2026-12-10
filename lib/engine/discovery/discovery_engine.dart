@@ -83,6 +83,7 @@ class DiscoveryEngine {
   bool _isScanning = false;
   int _advertisedTcpPort = 48290;
   bool _supports5Ghz = true;
+  int _tickCount = 0;
 
   bool get isScanning => _isScanning;
   List<DiscoveredPeer> get currentPeers =>
@@ -104,7 +105,8 @@ class DiscoveryEngine {
     _supports5Ghz = supports5Ghz;
     _peers.clear();
 
-    // 1. Start BLE beacon & scanner via native platform bridge.
+    // 1. Start BLE beacon & scanner + Android MulticastLock via native platform bridge.
+    await _platformBridge.setMulticastLock(true);
     final bleTag = await IdentityKeyStore.computeTruncatedBleTag(
       _identityStore.publicKey.bytes,
     );
@@ -137,6 +139,7 @@ class DiscoveryEngine {
 
     await _platformBridge.stopBleAdvertising();
     await _platformBridge.stopBleScanning();
+    await _platformBridge.setMulticastLock(false);
   }
 
   Future<void> _bindAndStartLanDiscovery() async {
@@ -148,10 +151,16 @@ class DiscoveryEngine {
         reusePort: !Platform.isWindows,
       );
       socket.broadcastEnabled = true;
-      try {
-        socket.joinMulticast(InternetAddress(multicastGroup));
-      } catch (_) {
-        // Fallback to subnet broadcast if multicast join is unsupported on adapter.
+      final interfaces = await getLocalWifiInterfaces();
+      for (final iface in interfaces) {
+        try {
+          socket.joinMulticast(InternetAddress(multicastGroup), iface);
+        } catch (_) {}
+      }
+      if (interfaces.isEmpty) {
+        try {
+          socket.joinMulticast(InternetAddress(multicastGroup));
+        } catch (_) {}
       }
       _udpSocket = socket;
       socket.listen((event) {
@@ -166,18 +175,25 @@ class DiscoveryEngine {
         );
       });
 
-      await broadcastPresenceOnce();
-      _announceTimer = Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => unawaited(broadcastPresenceOnce()),
-      );
+      _tickCount = 0;
+      await broadcastPresenceOnce(includeSubnetSweep: true);
+      _announceTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+        _tickCount++;
+        // Every 10 seconds run a quick /24 unicast sweep on hotspot/Wi-Fi subnets
+        // so peers behind strict multicast/broadcast filters still appear automatically.
+        unawaited(
+          broadcastPresenceOnce(includeSubnetSweep: _tickCount % 5 == 0),
+        );
+      });
     } catch (_) {
       // Headless/restricted environments continue gracefully with BLE or manual QR.
     }
   }
 
   /// Builds a signed LAN discovery announcement packet.
-  Future<Uint8List> buildSignedAnnouncementPacket() async {
+  Future<Uint8List> buildSignedAnnouncementPacket({
+    bool isReply = false,
+  }) async {
     final ts = DateTime.now().millisecondsSinceEpoch;
     final pubKeyB64 = base64Encode(_identityStore.publicKey.bytes);
     final payload = <String, dynamic>{
@@ -188,6 +204,7 @@ class DiscoveryEngine {
       'supports5Ghz': _supports5Ghz,
       'pubKey': pubKeyB64,
       'ts': ts,
+      if (isReply) 'isReply': true,
     };
     final canonical = utf8.encode(
       '$deviceId|$deviceName|${localPlatform.name}|$_advertisedTcpPort|$_supports5Ghz|$pubKeyB64|$ts',
@@ -197,13 +214,59 @@ class DiscoveryEngine {
     return Uint8List.fromList(utf8.encode(jsonEncode(payload)));
   }
 
-  Future<void> broadcastPresenceOnce() async {
+  Future<void> broadcastPresenceOnce({bool includeSubnetSweep = true}) async {
     final socket = _udpSocket;
     if (socket == null || !_isScanning) return;
     final packet = await buildSignedAnnouncementPacket();
+
+    // 1. Multicast + global broadcast
     try {
       socket.send(packet, InternetAddress(multicastGroup), discoveryPort);
     } catch (_) {}
+    try {
+      socket.send(packet, InternetAddress('255.255.255.255'), discoveryPort);
+    } catch (_) {}
+
+    // 2. Per-interface subnet broadcast + gateway unicast + optional /24 hotspot sweep
+    final addrs = await getLocalWifiAddresses();
+    final sentPrefixes = <String>{};
+    for (final addr in addrs) {
+      final parts = addr.address.split('.');
+      if (parts.length != 4) continue;
+      final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+      final selfHost = int.tryParse(parts[3]);
+      if (!sentPrefixes.add(prefix)) continue;
+
+      try {
+        socket.send(packet, InternetAddress('$prefix.255'), discoveryPort);
+      } catch (_) {}
+      try {
+        socket.send(packet, InternetAddress('$prefix.1'), discoveryPort);
+      } catch (_) {}
+
+      if (includeSubnetSweep && _isPrivateLanIpv4(addr.address)) {
+        for (var host = 2; host <= 254; host++) {
+          if (host == selfHost) continue;
+          try {
+            socket.send(
+              packet,
+              InternetAddress('$prefix.$host'),
+              discoveryPort,
+            );
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  static bool _isPrivateLanIpv4(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    final a = int.tryParse(parts[0]) ?? -1;
+    final b = int.tryParse(parts[1]) ?? -1;
+    return a == 10 ||
+        (a == 192 && b == 168) ||
+        (a == 172 && b >= 16 && b <= 31);
   }
 
   /// Validates and ingests an incoming signed LAN discovery packet.
@@ -265,6 +328,17 @@ class DiscoveryEngine {
       if (isNewLanPeer) {
         _sameNetworkController.add(SameNetworkPeerFound(peer));
       }
+
+      // Immediately unicast a direct reply back to the sender so stateful
+      // firewalls allow 2-way discovery even when inbound multicast is filtered.
+      final isReply = decoded['isReply'] as bool? ?? false;
+      final socket = _udpSocket;
+      if (!isReply && socket != null && _isScanning) {
+        final replyPacket = await buildSignedAnnouncementPacket(isReply: true);
+        try {
+          socket.send(replyPacket, InternetAddress(senderIp), discoveryPort);
+        } catch (_) {}
+      }
       return peer;
     } catch (_) {
       return null;
@@ -290,21 +364,37 @@ class DiscoveryEngine {
     _peersController.add(currentPeers);
   }
 
-  /// Checks local interfaces and returns non-loopback IPv4 Wi-Fi/LAN addresses.
-  static Future<List<InternetAddress>> getLocalWifiAddresses() async {
+  /// Returns active non-cellular, non-virtual Wi-Fi/hotspot network interfaces.
+  static Future<List<NetworkInterface>> getLocalWifiInterfaces() async {
     final interfaces = await NetworkInterface.list(
       type: InternetAddressType.IPv4,
       includeLoopback: false,
     );
-    final result = <InternetAddress>[];
+    final result = <NetworkInterface>[];
     for (final iface in interfaces) {
       final lower = iface.name.toLowerCase();
-      // Exclude cellular/mobile data interfaces on Android (rmnet/ccmni/pdp).
       if (lower.contains('rmnet') ||
           lower.contains('ccmni') ||
-          lower.contains('pdp')) {
+          lower.contains('pdp') ||
+          lower.contains('vethernet') ||
+          lower.contains('hyper-v') ||
+          lower.contains('wsl') ||
+          lower.contains('vmware') ||
+          lower.contains('virtualbox') ||
+          lower.contains('loopback') ||
+          lower.contains('docker')) {
         continue;
       }
+      result.add(iface);
+    }
+    return result;
+  }
+
+  /// Checks local interfaces and returns non-loopback IPv4 Wi-Fi/LAN addresses.
+  static Future<List<InternetAddress>> getLocalWifiAddresses() async {
+    final interfaces = await getLocalWifiInterfaces();
+    final result = <InternetAddress>[];
+    for (final iface in interfaces) {
       result.addAll(iface.addresses);
     }
     return result;

@@ -15,6 +15,10 @@ class MainActivity : FlutterActivity() {
         ).apply {
             handleIncomingIntent(intent, isInitial = true)
         }
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "com.nocapsender/qr_scanner",
+            QrScannerViewFactory(this) { platformBridge },
+        )
     }
 
     override fun onNewIntent(intent: Intent) {

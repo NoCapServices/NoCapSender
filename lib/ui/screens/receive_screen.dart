@@ -33,6 +33,7 @@ class ReceiveScreen extends StatelessWidget {
           left: [
             _DeviceVisibilityCard(
               isVisible: receiveCtrl.isVisible,
+              localIps: receiveCtrl.localIps,
               onToggleVisibility: receiveCtrl.toggleVisibility,
             ),
             _QrPairingCard(
@@ -53,10 +54,12 @@ class ReceiveScreen extends StatelessWidget {
 class _DeviceVisibilityCard extends StatelessWidget {
   const _DeviceVisibilityCard({
     required this.isVisible,
+    required this.localIps,
     required this.onToggleVisibility,
   });
 
   final bool isVisible;
+  final List<String> localIps;
   final VoidCallback onToggleVisibility;
 
   @override
@@ -88,6 +91,14 @@ class _DeviceVisibilityCard extends StatelessWidget {
             'Your device is visible to nearby devices. Keep NoCapSender open to receive files.',
             style: textTheme.bodyMedium,
           ),
+          if (localIps.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            StatusPill(
+              label: 'Local IP: ${localIps.join(' / ')}',
+              tone: StatusPillTone.neutral,
+              leadingIcon: LucideIcons.wifi,
+            ),
+          ],
         ],
       ),
     );

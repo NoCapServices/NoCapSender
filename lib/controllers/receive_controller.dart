@@ -48,12 +48,14 @@ class ReceiveController extends ChangeNotifier {
   ActiveTransfer? _incomingTransfer;
   IncomingTransferRequest? _pendingRequest;
   List<File> _lastSavedFiles = const <File>[];
+  List<String> _localIps = const <String>[];
   String? _activeTxId;
 
   bool get isVisible => _isVisible;
   bool get isScanning => _engine.discovery.isScanning;
   List<PeerDevice> get nearbyDevices =>
       List<PeerDevice>.unmodifiable(_nearbyDevices);
+  List<String> get localIps => List<String>.unmodifiable(_localIps);
   ActiveTransfer? get incomingTransfer => _incomingTransfer;
   IncomingTransferRequest? get pendingRequest => _pendingRequest;
   List<File> get lastSavedFiles => List<File>.unmodifiable(_lastSavedFiles);
@@ -71,7 +73,17 @@ class ReceiveController extends ChangeNotifier {
       tcpPort: port,
       supports5Ghz: _settings.supports5Ghz,
     );
+    await _refreshLocalIps();
     notifyListeners();
+  }
+
+  Future<void> _refreshLocalIps() async {
+    try {
+      final addrs = await DiscoveryEngine.getLocalWifiAddresses();
+      _localIps = addrs.map((a) => a.address).toList(growable: false);
+    } catch (_) {
+      _localIps = const <String>[];
+    }
   }
 
   Future<void> onLeaveReceivePage() async {
@@ -100,7 +112,18 @@ class ReceiveController extends ChangeNotifier {
   }
 
   Future<void> refreshNearbyDevices() async {
-    await _engine.discovery.broadcastPresenceOnce();
+    if (!_engine.discovery.isScanning) {
+      final port = await _engine.connectionManager.startServer(
+        onVerifiedSession: _attachSessionHandlers,
+      );
+      await _engine.discovery.startDiscovery(
+        tcpPort: port,
+        supports5Ghz: _settings.supports5Ghz,
+      );
+    } else {
+      await _engine.discovery.broadcastPresenceOnce(includeSubnetSweep: true);
+    }
+    await _refreshLocalIps();
     notifyListeners();
   }
 

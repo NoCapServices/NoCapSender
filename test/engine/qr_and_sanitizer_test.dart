@@ -48,6 +48,34 @@ void main() {
         );
       },
     );
+
+    test('falls back to LAN-direct QR without fake SSID when native hotspot is unavailable', () async {
+      final identity = IdentityKeyStore(storage: InMemoryKeyStorageBackend());
+      await identity.loadOrCreateIdentity();
+      final bridge = MockPlatformBridge(
+        hotspotSucceeds: false,
+        connectSucceeds: false,
+      );
+      final qrService = QrPairingService(
+        identityStore: identity,
+        platformBridge: bridge,
+      );
+
+      final payload = await qrService.createHotspotQrSession(
+        tcpPort: 48290,
+        prefer5Ghz: true,
+        overrideHostIp: '192.168.43.1',
+      );
+      expect(payload.isLanDirect, isTrue);
+      expect(payload.ssid, isEmpty);
+      expect(payload.hostIp, '192.168.43.1');
+
+      // connectToWifiHotspot is skipped for LAN-direct QR even if connectSucceeds=false.
+      final parsed = await qrService.parseAndConnectHotspot(
+        payload.toQrString(),
+      );
+      expect(parsed.hostIp, '192.168.43.1');
+    });
   });
 
   group('FileSanitizer', () {

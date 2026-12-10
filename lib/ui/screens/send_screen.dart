@@ -76,6 +76,7 @@ class SendScreen extends StatelessWidget {
                 onRefreshNearby: sendCtrl.refreshNearbyDevices,
                 onOpenQr: (tab) =>
                     QrPairingModal.show(context, initialTab: tab),
+                onConnectByIp: (ip) => sendCtrl.connectByIp(ip),
               ),
               _SendActionOrProgressCard(
                 sendCtrl: sendCtrl,
@@ -384,6 +385,7 @@ class _DeviceSelectionCard extends StatelessWidget {
     required this.onSelectDevice,
     required this.onRefreshNearby,
     required this.onOpenQr,
+    required this.onConnectByIp,
   });
 
   final List<PeerDevice> savedDevices;
@@ -397,6 +399,7 @@ class _DeviceSelectionCard extends StatelessWidget {
   final ValueChanged<String> onSelectDevice;
   final VoidCallback onRefreshNearby;
   final ValueChanged<int> onOpenQr;
+  final Future<bool> Function(String ip) onConnectByIp;
 
   @override
   Widget build(BuildContext context) {
@@ -500,10 +503,56 @@ class _DeviceSelectionCard extends StatelessWidget {
               icon: const Icon(LucideIcons.qrCode, size: 18),
               label: const Text('Connect via QR (Scan QR / Show QR)'),
             ),
+            const SizedBox(height: 8),
+            TextButton.icon(
+              onPressed: isConnecting
+                  ? null
+                  : () => _promptConnectByIp(context),
+              icon: const Icon(LucideIcons.globe, size: 15),
+              label: const Text('Connect directly by IP address'),
+            ),
           ],
         ],
       ),
     );
+  }
+
+  Future<void> _promptConnectByIp(BuildContext context) async {
+    final ipCtrl = TextEditingController();
+    final submitted = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Connect by IP'),
+        content: TextField(
+          controller: ipCtrl,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            hintText: 'e.g. 192.168.43.1',
+            labelText: 'Receiver local IP',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ipCtrl.text.trim()),
+            child: const Text('Connect'),
+          ),
+        ],
+      ),
+    );
+    ipCtrl.dispose();
+    if (submitted != null && submitted.isNotEmpty) {
+      final ok = await onConnectByIp(submitted);
+      if (!ok && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not reach $submitted:48290')),
+        );
+      }
+    }
   }
 }
 

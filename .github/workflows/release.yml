@@ -34,10 +34,11 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Package Windows Release ZIP
+      - name: Package Windows Release ZIP, Setup Installer & Standalone EXE
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.0.0" }
+          $ver = $tag.TrimStart("v")
           $releaseDir = "build\windows\x64\runner\Release"
           if (-not (Test-Path "$releaseDir\NoCapSender.exe")) {
             throw "Expected NoCapSender.exe not found in $releaseDir"
@@ -47,11 +48,62 @@ jobs:
           Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -Force
           Write-Host "Packaged $zipPath"
 
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          & $iscc "/DMyAppVersion=$ver" "windows\installer\nocapsender_setup.iss"
+          Write-Host "Packaged dist\NoCapSender-v$ver-Windows-x64-Setup.exe"
+
+          # Create single-file silent GUI self-extracting executable (NoCapSender-Standalone.exe)
+          $sfxWork = "dist\sfx_tmp"
+          New-Item -ItemType Directory -Force -Path $sfxWork | Out-Null
+          & 7z a -t7z -mx=5 "$sfxWork\app.7z" ".\$releaseDir\*"
+
+          $sfxModule = "$sfxWork\7zSD.sfx"
+          $sfxUrls = @(
+            "https://www.7-zip.org/a/7z2409-extra.7z",
+            "https://www.7-zip.org/a/7z2408-extra.7z",
+            "https://www.7-zip.org/a/7z2301-extra.7z"
+          )
+          foreach ($url in $sfxUrls) {
+            if (Test-Path $sfxModule) { break }
+            try {
+              $extraArchive = "$sfxWork\extra.7z"
+              Invoke-WebRequest -Uri $url -OutFile $extraArchive -UseBasicParsing
+              & 7z e $extraArchive "7zSD.sfx" "-o$sfxWork" -r -y | Out-Null
+            } catch {
+              Write-Warning "Could not download $url : $_"
+            }
+          }
+          if (-not (Test-Path $sfxModule)) {
+            $localSfx = "C:\Program Files\7-Zip\7z.sfx"
+            if (Test-Path $localSfx) {
+              Copy-Item $localSfx $sfxModule -Force
+            } else {
+              throw "Neither 7zSD.sfx nor 7z.sfx could be found."
+            }
+          }
+
+          $configContent = ";!@Install@!UTF-8!`r`nRunProgram=`"NoCapSender.exe`"`r`nGUIMode=`"2`"`r`n;!@InstallEnd@!`r`n"
+          $configPath = Join-Path $PWD "$sfxWork\config.txt"
+          [System.IO.File]::WriteAllText($configPath, $configContent, (New-Object System.Text.UTF8Encoding($false)))
+
+          cmd /c copy /b dist\sfx_tmp\7zSD.sfx + dist\sfx_tmp\config.txt + dist\sfx_tmp\app.7z dist\NoCapSender-Standalone.exe
+          if (-not (Test-Path "dist\NoCapSender-Standalone.exe")) {
+            throw "Failed to create dist\NoCapSender-Standalone.exe"
+          }
+          Remove-Item -Recurse -Force $sfxWork
+          Write-Host "Packaged dist\NoCapSender-Standalone.exe"
+
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: dist/NoCapSender-*-Windows-x64.zip
+          path: |
+            dist/NoCapSender-*-Windows-x64.zip
+            dist/NoCapSender-*-Windows-x64-Setup.exe
+            dist/NoCapSender-Standalone.exe
 
   build-android:
     name: Build Android Release (.apk)
@@ -121,4 +173,6 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/NoCapSender-*-Windows-x64.zip
+            release-assets/NoCapSender-*-Windows-x64-Setup.exe
+            release-assets/NoCapSender-Standalone.exe
             release-assets/NoCapSender-*-release.apk

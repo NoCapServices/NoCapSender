@@ -151,6 +151,12 @@ abstract interface class PlatformBridge {
   /// Opens a received file or destination folder using the OS shell / chooser.
   Future<bool> openPath(String path);
 
+  /// Acquires or releases Android Wi-Fi MulticastLock during LAN discovery.
+  Future<void> setMulticastLock(bool enabled);
+
+  /// Stream of QR payloads scanned from the native Android camera PlatformView.
+  Stream<String> get qrScanEvents;
+
   /// Returns any cold-start shared files/text sent to the app on launch (Android).
   Future<SharedIncomingPayload?> getInitialSharedPayload();
 
@@ -180,6 +186,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   Stream<dynamic>? _rawEventStream;
   Stream<BlePeerDiscoveryEvent>? _cachedBleStream;
   Stream<SharedIncomingPayload>? _cachedShareStream;
+  Stream<String>? _cachedQrScanStream;
 
   Stream<dynamic> get _rawEvents {
     _rawEventStream ??= _eventChannel.receiveBroadcastStream();
@@ -346,6 +353,26 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<void> setMulticastLock(bool enabled) async {
+    try {
+      await _methodChannel.invokeMethod<void>(
+        'setMulticastLock',
+        <String, Object?>{'enabled': enabled},
+      );
+    } catch (_) {}
+  }
+
+  @override
+  Stream<String> get qrScanEvents {
+    _cachedQrScanStream ??= _rawEvents
+        .where((event) => event is Map && event['type'] == 'qrScanned')
+        .map((event) => (event as Map<Object?, Object?>)['code'])
+        .where((code) => code is String && code.isNotEmpty)
+        .cast<String>();
+    return _cachedQrScanStream!;
+  }
+
+  @override
   Future<SharedIncomingPayload?> getInitialSharedPayload() async {
     final res = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
       'getInitialSharedPayload',
@@ -409,10 +436,13 @@ class MockPlatformBridge implements PlatformBridge {
       StreamController<BlePeerDiscoveryEvent>.broadcast();
   final StreamController<SharedIncomingPayload> _shareController =
       StreamController<SharedIncomingPayload>.broadcast();
+  final StreamController<String> _qrScanController =
+      StreamController<String>.broadcast();
   final List<String> injectedTexts = <String>[];
   final List<String> openedPaths = <String>[];
   bool isBleAdvertising = false;
   bool isBleScanning = false;
+  bool isMulticastLocked = false;
   HotspotInfo? activeHotspot;
   SharedIncomingPayload? initialSharedPayload;
   bool windowsSendToEnabled = false;
@@ -421,6 +451,8 @@ class MockPlatformBridge implements PlatformBridge {
 
   void emitShareIntent(SharedIncomingPayload payload) =>
       _shareController.add(payload);
+
+  void emitQrScanned(String code) => _qrScanController.add(code);
 
   @override
   Future<RadioStatus> getRadioStatus() async => radioStatus;
@@ -517,6 +549,14 @@ class MockPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<void> setMulticastLock(bool enabled) async {
+    isMulticastLocked = enabled;
+  }
+
+  @override
+  Stream<String> get qrScanEvents => _qrScanController.stream;
+
+  @override
   Future<SharedIncomingPayload?> getInitialSharedPayload() async {
     final payload = initialSharedPayload;
     initialSharedPayload = null;
@@ -540,5 +580,6 @@ class MockPlatformBridge implements PlatformBridge {
   Future<void> dispose() async {
     await _bleController.close();
     await _shareController.close();
+    await _qrScanController.close();
   }
 }

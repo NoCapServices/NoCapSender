@@ -133,8 +133,41 @@ class SendController extends ChangeNotifier {
       tcpPort: port,
       supports5Ghz: _settings.supports5Ghz,
     );
-    await _engine.discovery.broadcastPresenceOnce();
+    await _engine.discovery.broadcastPresenceOnce(includeSubnetSweep: true);
     notifyListeners();
+  }
+
+  /// Directly connects to a peer IP address when multicast/broadcast is filtered.
+  Future<bool> connectByIp(String hostIp, {int port = 48290}) async {
+    final trimmed = hostIp.trim();
+    if (trimmed.isEmpty) return false;
+    _isConnecting = true;
+    notifyListeners();
+    try {
+      final peer = DiscoveredPeer(
+        deviceId: 'manual-$trimmed',
+        name: trimmed,
+        platform: DevicePlatform.android,
+        supports5Ghz: true,
+        discoveredViaBle: false,
+        hostIp: trimmed,
+        tcpPort: port,
+      );
+      final session = await _engine.connectionManager.connectToPeer(
+        peer,
+        preferredBand: _settings.hotspotBand,
+      );
+      _verifiedSession = session;
+      _selectedDeviceId = session.peerId;
+      await _engine.discovery.stopDiscovery();
+      _isConnecting = false;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      _isConnecting = false;
+      notifyListeners();
+      return false;
+    }
   }
 
   /// Opens real OS file picker for the tapped category and hashes chosen files.

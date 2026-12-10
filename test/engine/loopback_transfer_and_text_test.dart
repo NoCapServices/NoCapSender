@@ -60,9 +60,17 @@ void main() {
         expect(peer!.name, 'Pixel 9 Pro');
         expect(foundEvent?.peer.hostIp, '192.168.1.44');
 
-        // Stop discovery disables BLE flags cleanly
+        // Start discovery acquires MulticastLock; stop discovery releases it and BLE flags cleanly
+        expect(
+          (senderEngine.platformBridge as MockPlatformBridge).isMulticastLocked,
+          isTrue,
+        );
         await senderEngine.discovery.stopDiscovery();
         expect(senderEngine.discovery.isScanning, isFalse);
+        expect(
+          (senderEngine.platformBridge as MockPlatformBridge).isMulticastLocked,
+          isFalse,
+        );
 
         await sub.cancel();
         await senderEngine.dispose();

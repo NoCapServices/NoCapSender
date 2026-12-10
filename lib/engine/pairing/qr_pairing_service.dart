@@ -37,6 +37,8 @@ class QrPairingPayload {
   final int expiresAtMs;
   final String band;
 
+  bool get isLanDirect => ssid.isEmpty;
+
   bool isExpired({DateTime? now}) {
     final currentMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
     return currentMs > expiresAtMs;
@@ -160,17 +162,18 @@ class QrPairingService {
     _activeOneTimeTokens[token] = expiresAtMs;
 
     return QrPairingPayload(
-      ssid: hotspot?.ssid.isNotEmpty == true ? hotspot!.ssid : generatedSsid,
-      passphrase: hotspot?.passphrase.isNotEmpty == true
-          ? hotspot!.passphrase
-          : generatedPass,
-      hostIp:
-          overrideHostIp ?? hotspot?.hostIp ?? localWifiIp ?? '192.168.43.1',
+      ssid: hotspot?.ssid.isNotEmpty == true ? hotspot!.ssid : '',
+      passphrase: hotspot?.ssid.isNotEmpty == true ? hotspot!.passphrase : '',
+      hostIp: overrideHostIp ?? hotspot?.hostIp ?? localWifiIp ?? '127.0.0.1',
       port: tcpPort,
       pubKeyFingerprint: _identityStore.fingerprint,
       oneTimeToken: token,
       expiresAtMs: expiresAtMs,
-      band: hotspot?.band ?? (prefer5Ghz ? '5GHz' : '2.4GHz'),
+      band:
+          hotspot?.band ??
+          (localWifiIp != null
+              ? 'Wi-Fi / LAN'
+              : (prefer5Ghz ? '5GHz' : '2.4GHz')),
     );
   }
 
@@ -193,7 +196,7 @@ class QrPairingService {
       );
     }
 
-    if (joinWifiHotspot) {
+    if (joinWifiHotspot && !payload.isLanDirect) {
       final alreadyReachable = await _isAlreadyReachableOnLan(
         payload.hostIp,
         payload.port,
