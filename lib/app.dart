@@ -95,6 +95,9 @@ class _NoCapSenderAppState extends State<NoCapSenderApp> {
       _settings.load(),
       _history.load(),
     ]);
+    try {
+      await _receive.ensureGlobalIncomingListener();
+    } catch (_) {}
     if (widget.initialSharedPaths.isNotEmpty) {
       await _send.addFilesFromPaths(widget.initialSharedPaths);
       _navigation.navigateTo(AppPage.send);

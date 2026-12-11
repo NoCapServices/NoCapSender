@@ -105,8 +105,11 @@ class DiscoveryEngine {
     _supports5Ghz = supports5Ghz;
     _peers.clear();
 
-    // 1. Start BLE beacon & scanner + Android MulticastLock via native platform bridge.
+    // 1. Start BLE beacon & scanner + Android MulticastLock & Wi-Fi binding.
     await _platformBridge.setMulticastLock(true);
+    if (enableUdpSocket && enableLanSocket) {
+      await _platformBridge.bindToLocalWifiNetwork(true);
+    }
     final bleTag = await IdentityKeyStore.computeTruncatedBleTag(
       _identityStore.publicKey.bytes,
     );
@@ -124,7 +127,7 @@ class DiscoveryEngine {
   }
 
   /// Stops all BLE advertising/scanning and UDP multicast discovery immediately.
-  Future<void> stopDiscovery() async {
+  Future<void> stopDiscovery({bool releaseWifiBinding = true}) async {
     if (!_isScanning) return;
     _isScanning = false;
 
@@ -140,6 +143,9 @@ class DiscoveryEngine {
     await _platformBridge.stopBleAdvertising();
     await _platformBridge.stopBleScanning();
     await _platformBridge.setMulticastLock(false);
+    if (releaseWifiBinding) {
+      await _platformBridge.bindToLocalWifiNetwork(false);
+    }
   }
 
   Future<void> _bindAndStartLanDiscovery() async {
@@ -177,13 +183,15 @@ class DiscoveryEngine {
 
       _tickCount = 0;
       await broadcastPresenceOnce(includeSubnetSweep: true);
-      _announceTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      _announceTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
         _tickCount++;
-        // Every 10 seconds run a quick /24 unicast sweep on hotspot/Wi-Fi subnets
-        // so peers behind strict multicast/broadcast filters still appear automatically.
-        unawaited(
-          broadcastPresenceOnce(includeSubnetSweep: _tickCount % 5 == 0),
-        );
+        final onHotspot = await _isOnHotspotSubnet();
+        // Run /24 unicast sweep every 4s on hotspot subnets (vs 10s on regular LAN)
+        // so peers appear within 2-4s even when APs drop broadcast packets.
+        final shouldSweep = onHotspot
+            ? (_tickCount % 2 == 0)
+            : (_tickCount % 5 == 0);
+        await broadcastPresenceOnce(includeSubnetSweep: shouldSweep);
       });
     } catch (_) {
       // Headless/restricted environments continue gracefully with BLE or manual QR.
@@ -257,6 +265,29 @@ class DiscoveryEngine {
         }
       }
     }
+  }
+
+  static Future<bool> _isOnHotspotSubnet() async {
+    try {
+      final ifaces = await getLocalWifiInterfaces();
+      for (final iface in ifaces) {
+        final name = iface.name.toLowerCase();
+        if (name.contains('ap') ||
+            name.contains('swlan') ||
+            name.contains('softap')) {
+          return true;
+        }
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          if (ip.startsWith('192.168.43.') ||
+              ip.startsWith('192.168.137.') ||
+              ip.startsWith('192.168.49.')) {
+            return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
   }
 
   static bool _isPrivateLanIpv4(String ip) {

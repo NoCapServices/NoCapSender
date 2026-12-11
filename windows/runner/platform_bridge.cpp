@@ -15,6 +15,7 @@
 #include <wrl/wrappers/corewrappers.h>
 
 #include <windows.devices.radios.h>
+#include <windows.foundation.collections.h>
 #include <windows.networking.connectivity.h>
 #include <windows.networking.networkoperators.h>
 
@@ -369,8 +370,18 @@ void PlatformBridge::HandleMethodCall(
     result->Success(flutter::EncodableValue(reinterpret_cast<INT_PTR>(res) > 32));
   } else if (method == "getInitialSharedPayload") {
     result->Success(flutter::EncodableValue());
-  } else if (method == "setMulticastLock") {
-    result->Success();
+  } else if (method == "setMulticastLock" ||
+             method == "bindToLocalWifiNetwork") {
+    result->Success(flutter::EncodableValue(true));
+  } else if (method == "openLocationSettings") {
+    result->Success(flutter::EncodableValue(false));
+  } else if (method == "openMobileHotspotSettings") {
+    const HINSTANCE res = ShellExecuteW(
+        nullptr, L"open", L"ms-settings:network-mobilehotspot", nullptr,
+        nullptr, SW_SHOWNORMAL);
+    result->Success(flutter::EncodableValue(reinterpret_cast<INT_PTR>(res) > 32));
+  } else if (method == "saveFileToDownloads") {
+    result->Success(flutter::EncodableValue());
   } else if (method == "isWindowsSendToInstalled") {
     result->Success(flutter::EncodableValue(IsWindowsSendToInstalled()));
   } else if (method == "setWindowsSendToEnabled") {
@@ -457,13 +468,36 @@ bool CreateTetheringManagerFromActiveProfile(
   }
 
   ComPtr<ABI::Windows::Networking::Connectivity::IConnectionProfile> profile;
-  if (FAILED(net_info->GetInternetConnectionProfile(&profile)) || !profile) {
-    return false;
+  if (SUCCEEDED(net_info->GetInternetConnectionProfile(&profile)) && profile) {
+    if (SUCCEEDED(tether_statics->CreateFromConnectionProfile(
+            profile.Get(), out_manager->GetAddressOf())) &&
+        (*out_manager != nullptr)) {
+      return true;
+    }
   }
 
-  return SUCCEEDED(tether_statics->CreateFromConnectionProfile(
-             profile.Get(), out_manager->GetAddressOf())) &&
-         (*out_manager != nullptr);
+  // Offline fallback: iterate all local network connection profiles when there is
+  // no active internet connection profile so LAN adapters can still host/inspect.
+  ComPtr<ABI::Windows::Foundation::Collections::IVectorView<
+      ABI::Windows::Networking::Connectivity::ConnectionProfile*>>
+      profiles;
+  if (SUCCEEDED(net_info->GetConnectionProfiles(&profiles)) && profiles) {
+    unsigned int count = 0;
+    if (SUCCEEDED(profiles->get_Size(&count))) {
+      for (unsigned int i = 0; i < count; ++i) {
+        ComPtr<ABI::Windows::Networking::Connectivity::IConnectionProfile>
+            candidate;
+        if (SUCCEEDED(profiles->GetAt(i, &candidate)) && candidate) {
+          if (SUCCEEDED(tether_statics->CreateFromConnectionProfile(
+                  candidate.Get(), out_manager->GetAddressOf())) &&
+              (*out_manager != nullptr)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace

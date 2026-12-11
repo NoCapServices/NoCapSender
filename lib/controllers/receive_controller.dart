@@ -60,6 +60,16 @@ class ReceiveController extends ChangeNotifier {
   IncomingTransferRequest? get pendingRequest => _pendingRequest;
   List<File> get lastSavedFiles => List<File>.unmodifiable(_lastSavedFiles);
 
+  /// Starts the persistent TCP listener on port 48290 globally at app startup so
+  /// incoming files and live text work across Home, Send, Receive, and Text screens.
+  Future<void> ensureGlobalIncomingListener() async {
+    await _engine.connectionManager.startServer(
+      onVerifiedSession: _attachSessionHandlers,
+    );
+    await _refreshLocalIps();
+    notifyListeners();
+  }
+
   /// Activates local TCP listener, device visibility, and on-demand discovery.
   Future<void> onEnterReceivePage() async {
     if (_activeOnPage) return;
@@ -164,15 +174,20 @@ class ReceiveController extends ChangeNotifier {
     if (accept && trustDevice) {
       final session = _verifiedSessions[req.peerId];
       if (session != null) {
-        final discoveredPlatform = _engine.discovery.currentPeers
-            .where((p) => (p.fingerprint ?? p.deviceId) == req.peerId)
-            .map((p) => p.platform)
+        final discovered = _engine.discovery.currentPeers
+            .where(
+              (peer) =>
+                  (peer.fingerprint ?? peer.deviceId) == req.peerId ||
+                  peer.hostIp == session.remoteHostIp,
+            )
             .firstOrNull;
         await _settings.savePinnedPeer(
           peerId: req.peerId,
-          displayName: req.peerName,
-          platform: discoveredPlatform ?? DevicePlatform.android,
+          displayName: discovered?.name ?? req.peerName,
+          platform: discovered?.platform ?? DevicePlatform.android,
           publicKeyBytes: session.keys.remotePublicKeyBytes,
+          lastHostIp: discovered?.hostIp ?? session.remoteHostIp,
+          tcpPort: discovered?.tcpPort ?? 48290,
         );
       }
     }
@@ -222,8 +237,28 @@ class ReceiveController extends ChangeNotifier {
 
   void _attachSessionHandlers(VerifiedSession session) {
     _verifiedSessions[session.peerId] = session;
+    final discoveredPeer = _engine.discovery.currentPeers
+        .where(
+          (peer) =>
+              (peer.fingerprint ?? peer.deviceId) == session.peerId ||
+              peer.hostIp == session.remoteHostIp,
+        )
+        .firstOrNull;
+    if (session.remoteHostIp != null) {
+      unawaited(
+        _settings.updateSavedPeerEndpoint(
+          peerIdOrFingerprint: session.peerId,
+          hostIp: session.remoteHostIp!,
+          tcpPort: discoveredPeer?.tcpPort ?? 48290,
+        ),
+      );
+    }
+
     final saveDir = _settings.createSenderSubfolders
-        ? p.join(_settings.saveLocation, session.peerName)
+        ? p.join(
+            _settings.saveLocation,
+            discoveredPeer?.name ?? session.peerName,
+          )
         : _settings.saveLocation;
 
     _sessionSubs.add(
@@ -273,6 +308,19 @@ class ReceiveController extends ChangeNotifier {
         snap.status == TransferStatus.failed ||
         snap.status == TransferStatus.cancelled) {
       _lastSavedFiles = snap.savedFiles;
+      if (snap.status == TransferStatus.completed &&
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.android) {
+        for (final file in snap.savedFiles) {
+          unawaited(
+            _engine.platformBridge.saveFileToDownloads(
+              tempPath: file.path,
+              fileName: p.basename(file.path),
+              mimeType: _guessMimeType(file.path),
+            ),
+          );
+        }
+      }
       final summary = snap.savedFiles.isEmpty
           ? '${snap.fileCount} incoming files'
           : snap.savedFiles.length == 1
@@ -304,19 +352,55 @@ class ReceiveController extends ChangeNotifier {
   void _onPeersUpdated(List<DiscoveredPeer> peers) {
     _nearbyDevices.clear();
     for (final peer in peers) {
+      final id = peer.fingerprint ?? peer.deviceId;
+      if (peer.hostIp != null) {
+        unawaited(
+          _settings.updateSavedPeerEndpoint(
+            peerIdOrFingerprint: id,
+            hostIp: peer.hostIp!,
+            tcpPort: peer.tcpPort ?? 48290,
+          ),
+        );
+      }
       _nearbyDevices.add(
         PeerDevice(
-          id: peer.fingerprint ?? peer.deviceId,
+          id: id,
           name: peer.name,
           platform: peer.platform,
-          availability: DeviceAvailability.ready,
+          availability: peer.isOnSameNetwork
+              ? DeviceAvailability.sameNetwork
+              : peer.hostIp == null
+              ? DeviceAvailability.bluetoothNearby
+              : DeviceAvailability.ready,
           statusSubtitle: peer.isOnSameNetwork
               ? 'Same Wi-Fi \u2022 ${peer.hostIp}'
-              : 'Nearby BLE',
+              : peer.hostIp == null
+              ? 'Bluetooth Nearby (Tap to Pair via QR)'
+              : 'Nearby',
+          isBleOnly: peer.hostIp == null && peer.discoveredViaBle,
+          lastHostIp: peer.hostIp,
+          lastTcpPort: peer.tcpPort,
         ),
       );
     }
     notifyListeners();
+  }
+
+  static String _guessMimeType(String path) {
+    final ext = p.extension(path).toLowerCase();
+    return switch (ext) {
+      '.jpg' || '.jpeg' => 'image/jpeg',
+      '.png' => 'image/png',
+      '.webp' => 'image/webp',
+      '.gif' => 'image/gif',
+      '.mp4' => 'video/mp4',
+      '.mov' => 'video/quicktime',
+      '.pdf' => 'application/pdf',
+      '.txt' => 'text/plain',
+      '.json' => 'application/json',
+      '.zip' => 'application/zip',
+      _ => 'application/octet-stream',
+    };
   }
 
   @override

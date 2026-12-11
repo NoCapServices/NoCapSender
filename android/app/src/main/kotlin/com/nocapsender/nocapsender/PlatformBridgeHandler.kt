@@ -14,9 +14,11 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -27,17 +29,21 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -89,6 +95,7 @@ class PlatformBridgeHandler(
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var boundNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var localWifiCallback: ConnectivityManager.NetworkCallback? = null
     private var hasProcessNetworkBinding = false
     private var p2pChannel: WifiP2pManager.Channel? = null
 
@@ -107,6 +114,7 @@ class PlatformBridgeHandler(
         stopBleScanning()
         stopLocalHotspot()
         setMulticastLock(false)
+        unbindLocalWifiNetwork()
         disconnectWifiHotspot()
         stopWifiDirect()
         shareExecutor.shutdownNow()
@@ -200,6 +208,21 @@ class PlatformBridgeHandler(
                 setMulticastLock(enabled)
                 result.success(null)
             }
+            "openLocationSettings" -> result.success(openLocationSettings())
+            "openMobileHotspotSettings" -> result.success(openMobileHotspotSettings())
+            "bindToLocalWifiNetwork" -> {
+                val enable = call.argument<Boolean>("enable") ?: false
+                bindToLocalWifiNetwork(enable, result)
+            }
+            "saveFileToDownloads" -> {
+                val tempPath = call.argument<String>("tempPath") ?: ""
+                val fileName = call.argument<String>("fileName") ?: ""
+                val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                shareExecutor.execute {
+                    val savedUri = saveFileToDownloads(tempPath, fileName, mimeType)
+                    mainHandler.post { result.success(savedUri) }
+                }
+            }
             else -> result.notImplemented()
         }
     }
@@ -247,17 +270,31 @@ class PlatformBridgeHandler(
         } catch (_: Throwable) {
             false
         }
+        val locationEnabled = if (Build.VERSION.SDK_INT <= 32) {
+            try {
+                val lm = activity.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                if (lm != null) LocationManagerCompat.isLocationEnabled(lm) else true
+            } catch (_: Throwable) {
+                true
+            }
+        } else {
+            true
+        }
         return mapOf(
             "wifiEnabled" to wifiManager.isWifiEnabled,
             "bluetoothEnabled" to (bluetoothAdapter?.isEnabled == true),
             "supports5Ghz" to supports5Ghz,
             "permissionsGranted" to hasAllRequiredPermissions(),
             "firewallReady" to true,
+            "locationEnabled" to locationEnabled,
         )
     }
 
     private fun requiredPermissions(): Array<String> {
         val perms = mutableListOf(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= 36) {
+            perms.add("android.permission.ACCESS_LOCAL_NETWORK")
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
         } else {
@@ -654,6 +691,153 @@ class PlatformBridgeHandler(
         try {
             manager.removeGroup(channel, null)
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun openLocationSettings(): Boolean {
+        return try {
+            val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun openMobileHotspotSettings(): Boolean {
+        return try {
+            val intent = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun bindToLocalWifiNetwork(enable: Boolean, result: MethodChannel.Result) {
+        if (!enable) {
+            unbindLocalWifiNetwork()
+            result.success(true)
+            return
+        }
+        if (isSystemWifiApEnabled() || hotspotReservation != null) {
+            result.success(false)
+            return
+        }
+        unbindLocalWifiNetwork()
+
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+
+        var settled = false
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                connectivityManager.bindProcessToNetwork(network)
+                hasProcessNetworkBinding = true
+                if (!settled) {
+                    settled = true
+                    mainHandler.post { result.success(true) }
+                }
+            }
+
+            override fun onUnavailable() {
+                if (!settled) {
+                    settled = true
+                    mainHandler.post { result.success(false) }
+                }
+            }
+        }
+        localWifiCallback = callback
+        try {
+            connectivityManager.requestNetwork(request, callback, 1200)
+        } catch (_: Throwable) {
+            localWifiCallback = null
+            if (!settled) {
+                settled = true
+                result.success(false)
+            }
+        }
+    }
+
+    private fun unbindLocalWifiNetwork() {
+        val cb = localWifiCallback
+        if (cb != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {
+            }
+            localWifiCallback = null
+        }
+        if (hasProcessNetworkBinding && boundNetworkCallback == null) {
+            connectivityManager.bindProcessToNetwork(null)
+            hasProcessNetworkBinding = false
+        }
+    }
+
+    private fun saveFileToDownloads(
+        tempPath: String,
+        fileName: String,
+        mimeType: String,
+    ): String? {
+        if (tempPath.isBlank() || fileName.isBlank()) return null
+        val src = File(tempPath)
+        if (!src.exists() || !src.isFile) return null
+        val safeName = sanitizeSharedFilename(fileName)
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(
+                        MediaStore.Downloads.MIME_TYPE,
+                        mimeType.ifBlank { "application/octet-stream" },
+                    )
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        "${Environment.DIRECTORY_DOWNLOADS}/NoCapSender",
+                    )
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = activity.contentResolver
+                val uri = resolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values,
+                ) ?: return null
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(src).use { input ->
+                        input.copyTo(out, 64 * 1024)
+                    }
+                } ?: return null
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri.toString()
+            } else {
+                @Suppress("DEPRECATION")
+                val downloadsDir = File(
+                    Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS,
+                    ),
+                    "NoCapSender",
+                )
+                downloadsDir.mkdirs()
+                val dst = File(downloadsDir, safeName)
+                if (src.absolutePath != dst.absolutePath) {
+                    FileInputStream(src).use { input ->
+                        FileOutputStream(dst).use { out ->
+                            input.copyTo(out, 64 * 1024)
+                        }
+                    }
+                }
+                dst.absolutePath
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 

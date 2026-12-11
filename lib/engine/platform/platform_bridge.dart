@@ -10,6 +10,7 @@ class RadioStatus {
     required this.supports5Ghz,
     required this.permissionsGranted,
     this.firewallReady = true,
+    this.locationEnabled = true,
   });
 
   final bool wifiEnabled;
@@ -17,8 +18,9 @@ class RadioStatus {
   final bool supports5Ghz;
   final bool permissionsGranted;
   final bool firewallReady;
+  final bool locationEnabled;
 
-  bool get isReady => wifiEnabled && permissionsGranted;
+  bool get isReady => wifiEnabled && permissionsGranted && locationEnabled;
 
   factory RadioStatus.fromMap(Map<Object?, Object?> map) {
     return RadioStatus(
@@ -27,6 +29,7 @@ class RadioStatus {
       supports5Ghz: map['supports5Ghz'] as bool? ?? false,
       permissionsGranted: map['permissionsGranted'] as bool? ?? false,
       firewallReady: map['firewallReady'] as bool? ?? true,
+      locationEnabled: map['locationEnabled'] as bool? ?? true,
     );
   }
 }
@@ -156,6 +159,22 @@ abstract interface class PlatformBridge {
 
   /// Stream of QR payloads scanned from the native Android camera PlatformView.
   Stream<String> get qrScanEvents;
+
+  /// Opens OS Location settings (needed on Android <= 12 for LocalOnlyHotspot/BLE).
+  Future<bool> openLocationSettings();
+
+  /// Opens OS Mobile Hotspot settings as manual fallback when programmatic AP is blocked.
+  Future<bool> openMobileHotspotSettings();
+
+  /// Binds process sockets strictly to active Wi-Fi/hotspot interface on Android.
+  Future<bool> bindToLocalWifiNetwork(bool enable);
+
+  /// Exports a received file via Android MediaStore Downloads (API 29+) or public Downloads.
+  Future<String?> saveFileToDownloads({
+    required String tempPath,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+  });
 
   /// Returns any cold-start shared files/text sent to the app on launch (Android).
   Future<SharedIncomingPayload?> getInitialSharedPayload();
@@ -373,6 +392,63 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<bool> openLocationSettings() async {
+    try {
+      final res = await _methodChannel.invokeMethod<bool>(
+        'openLocationSettings',
+      );
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> openMobileHotspotSettings() async {
+    try {
+      final res = await _methodChannel.invokeMethod<bool>(
+        'openMobileHotspotSettings',
+      );
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> bindToLocalWifiNetwork(bool enable) async {
+    try {
+      final res = await _methodChannel.invokeMethod<bool>(
+        'bindToLocalWifiNetwork',
+        <String, Object?>{'enable': enable},
+      );
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<String?> saveFileToDownloads({
+    required String tempPath,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+  }) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'saveFileToDownloads',
+        <String, Object?>{
+          'tempPath': tempPath,
+          'fileName': fileName,
+          'mimeType': mimeType,
+        },
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<SharedIncomingPayload?> getInitialSharedPayload() async {
     final res = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
       'getInitialSharedPayload',
@@ -443,6 +519,10 @@ class MockPlatformBridge implements PlatformBridge {
   bool isBleAdvertising = false;
   bool isBleScanning = false;
   bool isMulticastLocked = false;
+  bool isWifiNetworkBound = false;
+  bool locationSettingsOpened = false;
+  bool hotspotSettingsOpened = false;
+  final List<String> downloadedFiles = <String>[];
   HotspotInfo? activeHotspot;
   SharedIncomingPayload? initialSharedPayload;
   bool windowsSendToEnabled = false;
@@ -555,6 +635,34 @@ class MockPlatformBridge implements PlatformBridge {
 
   @override
   Stream<String> get qrScanEvents => _qrScanController.stream;
+
+  @override
+  Future<bool> openLocationSettings() async {
+    locationSettingsOpened = true;
+    return true;
+  }
+
+  @override
+  Future<bool> openMobileHotspotSettings() async {
+    hotspotSettingsOpened = true;
+    return true;
+  }
+
+  @override
+  Future<bool> bindToLocalWifiNetwork(bool enable) async {
+    isWifiNetworkBound = enable;
+    return true;
+  }
+
+  @override
+  Future<String?> saveFileToDownloads({
+    required String tempPath,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+  }) async {
+    downloadedFiles.add(fileName);
+    return tempPath;
+  }
 
   @override
   Future<SharedIncomingPayload?> getInitialSharedPayload() async {

@@ -72,7 +72,28 @@ class SendScreen extends StatelessWidget {
                     sendCtrl.showNearbyAndQr || selectedDevice == null,
                 isScanning: sendCtrl.isScanning,
                 onToggleNearby: () => sendCtrl.toggleNearbyAndQr(),
-                onSelectDevice: sendCtrl.selectAndConnectPeer,
+                onSelectDevice: (id) async {
+                  final dev = allDevices.where((d) => d.id == id).firstOrNull;
+                  if (dev != null && dev.isBleOnly) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'Bluetooth-only peer: Show or Scan QR (or share hotspot) to connect.',
+                        ),
+                      ),
+                    );
+                    await QrPairingModal.show(context, initialTab: 0);
+                    return;
+                  }
+                  final ok = await sendCtrl.selectAndConnectPeer(id);
+                  if (!ok &&
+                      context.mounted &&
+                      sendCtrl.lastConnectionError != null) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text(sendCtrl.lastConnectionError!)),
+                    );
+                  }
+                },
                 onRefreshNearby: sendCtrl.refreshNearbyDevices,
                 onOpenQr: (tab) =>
                     QrPairingModal.show(context, initialTab: tab),
@@ -492,8 +513,12 @@ class _DeviceSelectionCard extends StatelessWidget {
                 DeviceRowTile(
                   device: nearbyDevices[i],
                   isSelected: selectedDeviceId == nearbyDevices[i].id,
-                  badgeLabel: nearbyDevices[i].availability.label,
-                  badgeTone: StatusPillTone.positive,
+                  badgeLabel: nearbyDevices[i].isBleOnly
+                      ? 'Bluetooth Nearby (Tap to Pair via QR)'
+                      : nearbyDevices[i].availability.label,
+                  badgeTone: nearbyDevices[i].isBleOnly
+                      ? StatusPillTone.warning
+                      : StatusPillTone.positive,
                   onTap: () => onSelectDevice(nearbyDevices[i].id),
                 ),
               ],

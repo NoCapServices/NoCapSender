@@ -61,6 +61,8 @@ class SettingsController extends ChangeNotifier {
 
   final List<PeerDevice> _savedDevices = <PeerDevice>[];
   final Map<String, String> _deviceIdToFingerprint = <String, String>{};
+  final Map<String, ({String hostIp, int tcpPort})> _deviceEndpoints =
+      <String, ({String hostIp, int tcpPort})>{};
 
   HotspotBand get hotspotBand => _hotspotBand;
   String get saveLocation => _saveLocation;
@@ -77,6 +79,7 @@ class SettingsController extends ChangeNotifier {
   bool get isWindowsSendToEnabled => _windowsSendToEnabled;
   RadioStatus get radioStatus => _radioStatus;
   bool get supports5Ghz => _radioStatus.supports5Ghz;
+  bool get locationEnabled => _radioStatus.locationEnabled;
   bool get wirelessEnabled =>
       _radioStatus.wifiEnabled && _radioStatus.bluetoothEnabled;
   bool get needsWirelessApproval => _needsWirelessApproval;
@@ -85,6 +88,15 @@ class SettingsController extends ChangeNotifier {
 
   String? fingerprintForDevice(String deviceId) =>
       _deviceIdToFingerprint[deviceId];
+
+  ({String hostIp, int tcpPort})? endpointForDevice(String deviceId) =>
+      _deviceEndpoints[deviceId];
+
+  Future<bool> openLocationSettings() =>
+      _engine.platformBridge.openLocationSettings();
+
+  Future<bool> openMobileHotspotSettings() =>
+      _engine.platformBridge.openMobileHotspotSettings();
 
   Future<void> load() async {
     _prefs ??= await SharedPreferences.getInstance();
@@ -173,7 +185,8 @@ class SettingsController extends ChangeNotifier {
       _needsWirelessApproval =
           !_radioStatus.wifiEnabled ||
           !_radioStatus.bluetoothEnabled ||
-          !_radioStatus.permissionsGranted;
+          !_radioStatus.permissionsGranted ||
+          !_radioStatus.locationEnabled;
     }
     notifyListeners();
   }
@@ -321,6 +334,8 @@ class SettingsController extends ChangeNotifier {
     required String displayName,
     required DevicePlatform platform,
     required Uint8List publicKeyBytes,
+    String? lastHostIp,
+    int? tcpPort,
   }) async {
     if (!_rememberPairedDevices) return;
     final pinned = await _engine.trustedPeers.pinPeer(
@@ -329,6 +344,13 @@ class SettingsController extends ChangeNotifier {
       publicKeyBytes: publicKeyBytes,
     );
     _deviceIdToFingerprint[pinned.peerId] = pinned.fingerprint;
+    if (lastHostIp != null && lastHostIp.isNotEmpty) {
+      _deviceEndpoints[pinned.peerId] = (
+        hostIp: lastHostIp,
+        tcpPort: tcpPort ?? 48290,
+      );
+    }
+    final ep = _deviceEndpoints[pinned.peerId];
 
     final idx = _savedDevices.indexWhere((d) => d.id == pinned.peerId);
     final device = PeerDevice(
@@ -337,7 +359,11 @@ class SettingsController extends ChangeNotifier {
       platform: platform,
       isTrusted: true,
       availability: DeviceAvailability.ready,
-      statusSubtitle: 'Ed25519 ${pinned.fingerprint.substring(0, 8)}...',
+      statusSubtitle: ep != null
+          ? 'Last IP ${ep.hostIp} \u2022 Ed25519 ${pinned.fingerprint.substring(0, 6)}...'
+          : 'Ed25519 ${pinned.fingerprint.substring(0, 8)}...',
+      lastHostIp: ep?.hostIp,
+      lastTcpPort: ep?.tcpPort,
     );
     if (idx >= 0) {
       _savedDevices[idx] = device;
@@ -348,8 +374,40 @@ class SettingsController extends ChangeNotifier {
     await _persistSavedPeers();
   }
 
+  /// Updates persisted last-known LAN endpoint for a saved/pinned peer.
+  Future<void> updateSavedPeerEndpoint({
+    required String peerIdOrFingerprint,
+    required String hostIp,
+    int tcpPort = 48290,
+  }) async {
+    final idx = _savedDevices.indexWhere(
+      (d) =>
+          d.id == peerIdOrFingerprint ||
+          _deviceIdToFingerprint[d.id] == peerIdOrFingerprint,
+    );
+    if (idx < 0) return;
+    final targetId = _savedDevices[idx].id;
+    final existing = _deviceEndpoints[targetId];
+    if (existing != null &&
+        existing.hostIp == hostIp &&
+        existing.tcpPort == tcpPort) {
+      return;
+    }
+    _deviceEndpoints[targetId] = (hostIp: hostIp, tcpPort: tcpPort);
+    final fp = _deviceIdToFingerprint[targetId] ?? targetId;
+    _savedDevices[idx] = _savedDevices[idx].copyWith(
+      lastHostIp: hostIp,
+      lastTcpPort: tcpPort,
+      statusSubtitle:
+          'Last IP $hostIp \u2022 Ed25519 ${fp.substring(0, fp.length >= 6 ? 6 : fp.length)}...',
+    );
+    notifyListeners();
+    await _persistSavedPeers();
+  }
+
   Future<void> revokeDevice(String deviceId) async {
     final fp = _deviceIdToFingerprint.remove(deviceId);
+    _deviceEndpoints.remove(deviceId);
     if (fp != null) {
       _engine.trustedPeers.revokeByFingerprint(fp);
     }
@@ -373,12 +431,15 @@ class SettingsController extends ChangeNotifier {
     if (raw == null) return;
     _savedDevices.clear();
     _deviceIdToFingerprint.clear();
+    _deviceEndpoints.clear();
     for (final entry in raw) {
       try {
         final m = jsonDecode(entry) as Map<String, dynamic>;
         final pubBytes = base64Decode(m['pubKey'] as String);
         final peerId = m['id'] as String;
         final name = m['name'] as String;
+        final lastHostIp = m['lastHostIp'] as String?;
+        final tcpPort = m['tcpPort'] as int?;
         final platform = m['platform'] == DevicePlatform.windows.name
             ? DevicePlatform.windows
             : DevicePlatform.android;
@@ -388,6 +449,12 @@ class SettingsController extends ChangeNotifier {
           publicKeyBytes: pubBytes,
         );
         _deviceIdToFingerprint[peerId] = pinned.fingerprint;
+        if (lastHostIp != null && lastHostIp.isNotEmpty) {
+          _deviceEndpoints[peerId] = (
+            hostIp: lastHostIp,
+            tcpPort: tcpPort ?? 48290,
+          );
+        }
         _savedDevices.add(
           PeerDevice(
             id: peerId,
@@ -395,7 +462,11 @@ class SettingsController extends ChangeNotifier {
             platform: platform,
             isTrusted: true,
             availability: DeviceAvailability.ready,
-            statusSubtitle: 'Ed25519 ${pinned.fingerprint.substring(0, 8)}...',
+            statusSubtitle: lastHostIp != null && lastHostIp.isNotEmpty
+                ? 'Last IP $lastHostIp \u2022 Ed25519 ${pinned.fingerprint.substring(0, 6)}...'
+                : 'Ed25519 ${pinned.fingerprint.substring(0, 8)}...',
+            lastHostIp: lastHostIp,
+            lastTcpPort: tcpPort ?? 48290,
           ),
         );
       } catch (_) {}
@@ -411,12 +482,15 @@ class SettingsController extends ChangeNotifier {
           ? null
           : _engine.trustedPeers.getByFingerprint(fp);
       if (pinned == null) continue;
+      final ep = _deviceEndpoints[dev.id];
       encoded.add(
         jsonEncode(<String, dynamic>{
           'id': dev.id,
           'name': dev.name,
           'platform': dev.platform.name,
           'pubKey': base64Encode(pinned.publicKeyBytes),
+          if (ep != null) 'lastHostIp': ep.hostIp,
+          if (ep != null) 'tcpPort': ep.tcpPort,
         }),
       );
     }

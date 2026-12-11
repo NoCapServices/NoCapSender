@@ -74,6 +74,40 @@ class WirelessApprovalModal extends StatelessWidget {
                   ],
                 ),
               ),
+              if (!context.watch<SettingsController>().locationEnabled) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: colors.canvas,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: colors.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        LucideIcons.mapPin,
+                        size: 18,
+                        color: colors.primaryText,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'System Location is OFF (required on Android 12 & below for Wi-Fi Hotspot/BLE).',
+                          style: textTheme.bodyMedium,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      TextButton(
+                        onPressed: () => context
+                            .read<SettingsController>()
+                            .openLocationSettings(),
+                        child: const Text('Location Settings'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(height: 10),
               Align(
                 alignment: Alignment.centerLeft,

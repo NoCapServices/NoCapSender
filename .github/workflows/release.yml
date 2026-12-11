@@ -85,7 +85,7 @@ jobs:
             }
           }
 
-          $configContent = ";!@Install@!UTF-8!`r`nRunProgram=`"NoCapSender.exe`"`r`nGUIMode=`"2`"`r`n;!@InstallEnd@!`r`n"
+          $configContent = ";!@Install@!UTF-8!`r`nInstallPath=`"%LOCALAPPDATA%\\NoCapSender\\Standalone`"`r`nRunProgram=`"NoCapSender.exe`"`r`nGUIMode=`"2`"`r`n;!@InstallEnd@!`r`n"
           $configPath = Join-Path $PWD "$sfxWork\config.txt"
           [System.IO.File]::WriteAllText($configPath, $configContent, (New-Object System.Text.UTF8Encoding($false)))
 

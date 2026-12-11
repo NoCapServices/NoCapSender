@@ -361,17 +361,40 @@ class TransferEngine {
         savedFiles.clear();
         targetFiles.clear();
         hashSinks.clear();
-        await Directory(saveDirectory).create(recursive: true);
 
-        for (var i = 0; i < expectedMeta.length; i++) {
-          final safeFile = FileSanitizer.resolveSandboxedTarget(
-            saveDirectory: saveDirectory,
-            rawFilename: expectedMeta[i].name,
-            overwrite: overwriteDuplicates,
+        var effectiveSaveDir = saveDirectory;
+        try {
+          await Directory(effectiveSaveDir).create(recursive: true);
+          for (var i = 0; i < expectedMeta.length; i++) {
+            final safeFile = FileSanitizer.resolveSandboxedTarget(
+              saveDirectory: effectiveSaveDir,
+              rawFilename: expectedMeta[i].name,
+              overwrite: overwriteDuplicates,
+            );
+            targetFiles[i] = safeFile;
+            openWriters[i] = await safeFile.open(mode: FileMode.write);
+            hashSinks[i] = FileSanitizer.newSha256Sink();
+          }
+        } on FileSystemException {
+          // Scoped Storage fallback (Android 11+): stage in writable app temp
+          // so TransferEngine verifies SHA-256 cleanly before MediaStore export.
+          await cleanupOpenWriters(deletePartial: true);
+          targetFiles.clear();
+          hashSinks.clear();
+          final fallbackDir = await Directory.systemTemp.createTemp(
+            'nocap_rx_',
           );
-          targetFiles[i] = safeFile;
-          openWriters[i] = await safeFile.open(mode: FileMode.write);
-          hashSinks[i] = FileSanitizer.newSha256Sink();
+          effectiveSaveDir = fallbackDir.path;
+          for (var i = 0; i < expectedMeta.length; i++) {
+            final safeFile = FileSanitizer.resolveSandboxedTarget(
+              saveDirectory: effectiveSaveDir,
+              rawFilename: expectedMeta[i].name,
+              overwrite: overwriteDuplicates,
+            );
+            targetFiles[i] = safeFile;
+            openWriters[i] = await safeFile.open(mode: FileMode.write);
+            hashSinks[i] = FileSanitizer.newSha256Sink();
+          }
         }
         sw
           ..reset()

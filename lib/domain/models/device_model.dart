@@ -12,6 +12,7 @@ enum DeviceAvailability {
   ready('Ready'),
   connected('Connected'),
   sameNetwork('Same Wi-Fi'),
+  bluetoothNearby('Bluetooth Nearby'),
   busy('Busy');
 
   const DeviceAvailability(this.label);
@@ -28,6 +29,9 @@ class PeerDevice {
     this.availability = DeviceAvailability.ready,
     this.statusSubtitle = 'Ready to connect',
     this.lastSeenLabel = 'Just now',
+    this.isBleOnly = false,
+    this.lastHostIp,
+    this.lastTcpPort,
   });
 
   final String id;
@@ -37,6 +41,9 @@ class PeerDevice {
   final DeviceAvailability availability;
   final String statusSubtitle;
   final String lastSeenLabel;
+  final bool isBleOnly;
+  final String? lastHostIp;
+  final int? lastTcpPort;
 
   PeerDevice copyWith({
     String? id,
@@ -46,6 +53,9 @@ class PeerDevice {
     DeviceAvailability? availability,
     String? statusSubtitle,
     String? lastSeenLabel,
+    bool? isBleOnly,
+    String? lastHostIp,
+    int? lastTcpPort,
   }) {
     return PeerDevice(
       id: id ?? this.id,
@@ -55,6 +65,9 @@ class PeerDevice {
       availability: availability ?? this.availability,
       statusSubtitle: statusSubtitle ?? this.statusSubtitle,
       lastSeenLabel: lastSeenLabel ?? this.lastSeenLabel,
+      isBleOnly: isBleOnly ?? this.isBleOnly,
+      lastHostIp: lastHostIp ?? this.lastHostIp,
+      lastTcpPort: lastTcpPort ?? this.lastTcpPort,
     );
   }
 }

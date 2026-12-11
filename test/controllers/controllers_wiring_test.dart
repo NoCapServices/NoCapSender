@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nocapsender/controllers/history_controller.dart';
@@ -226,5 +227,105 @@ void main() {
     textCtrl.dispose();
     settings.dispose();
     await engine.dispose();
+  });
+
+  test('Global listener accepts incoming files without entering Receive screen & Saved Device reconnects via persisted IP', () async {
+    final tempDir = await Directory.systemTemp.createTemp('nocap_global_rx_');
+    addTearDown(() => tempDir.delete(recursive: true));
+    final srcFile = File(p.join(tempDir.path, 'hello.txt'));
+    await srcFile.writeAsString('NoCapSender End-to-End Reliability');
+    final expectedSha = await FileSanitizer.computeFileSha256(srcFile);
+
+    final rxEngine = NoCapSenderEngine.create(
+      keyStorage: InMemoryKeyStorageBackend(),
+      platformBridge: MockPlatformBridge(),
+      deviceId: 'rx-global',
+      deviceName: 'Global-Receiver',
+      localPlatform: DevicePlatform.android,
+      enableLanDiscoverySocket: false,
+      defaultListenPort: 0,
+    );
+    await rxEngine.initialize();
+    final rxSettings = SettingsController(engine: rxEngine);
+    await rxSettings.load();
+    await rxSettings.setSaveLocation(tempDir.path);
+    await rxSettings.setCreateSenderSubfolders(false);
+    final rxHistory = HistoryController();
+    final rxCtrl = ReceiveController(
+      engine: rxEngine,
+      settings: rxSettings,
+      history: rxHistory,
+    );
+
+    // Start global incoming listener WITHOUT ever calling onEnterReceivePage().
+    await rxCtrl.ensureGlobalIncomingListener();
+    final listenPort = rxEngine.connectionManager.listeningPort!;
+    rxCtrl.addListener(() {
+      if (rxCtrl.pendingRequest != null) {
+        rxCtrl.respondToIncomingRequest(accept: true, trustDevice: true);
+      }
+    });
+
+    final txEngine = NoCapSenderEngine.create(
+      keyStorage: InMemoryKeyStorageBackend(),
+      platformBridge: MockPlatformBridge(),
+      deviceId: 'tx-saved',
+      deviceName: 'Saved-Sender',
+      localPlatform: DevicePlatform.windows,
+      enableLanDiscoverySocket: false,
+      defaultListenPort: 0,
+    );
+    await txEngine.initialize();
+    final txSettings = SettingsController(engine: txEngine);
+    await txSettings.load();
+    final txHistory = HistoryController();
+    final txCtrl = SendController(
+      engine: txEngine,
+      settings: txSettings,
+      history: txHistory,
+    );
+
+    // Save peer endpoint directly via SettingsController & verify persistence across reload
+    await txSettings.savePinnedPeer(
+      peerId: rxEngine.identityStore.fingerprint,
+      displayName: 'Global-Receiver',
+      platform: DevicePlatform.android,
+      publicKeyBytes: Uint8List.fromList(
+        rxEngine.identityStore.publicKey.bytes,
+      ),
+      lastHostIp: '127.0.0.1',
+      tcpPort: listenPort,
+    );
+    final ep = txSettings.endpointForDevice(rxEngine.identityStore.fingerprint);
+    expect(ep, isNotNull);
+    expect(ep!.hostIp, '127.0.0.1');
+    expect(ep.tcpPort, listenPort);
+
+    // Connect straight to Saved Device WITHOUT discovery running
+    final connected = await txCtrl.selectAndConnectPeer(
+      rxEngine.identityStore.fingerprint,
+    );
+    expect(connected, isTrue);
+
+    await txCtrl.addFilesFromPaths(<String>[srcFile.path]);
+    final rxDone = Completer<void>();
+    rxHistory.addListener(() {
+      if (rxHistory.entries.isNotEmpty && !rxDone.isCompleted) {
+        rxDone.complete();
+      }
+    });
+    await txCtrl.sendFiles('Global-Receiver');
+    await rxDone.future.timeout(const Duration(seconds: 10));
+
+    expect(rxCtrl.lastSavedFiles.length, 1);
+    expect(
+      await FileSanitizer.computeFileSha256(rxCtrl.lastSavedFiles.first),
+      expectedSha,
+    );
+
+    txCtrl.dispose();
+    rxCtrl.dispose();
+    await txEngine.dispose();
+    await rxEngine.dispose();
   });
 }

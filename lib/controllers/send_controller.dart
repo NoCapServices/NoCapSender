@@ -44,6 +44,7 @@ class SendController extends ChangeNotifier {
 
   String? _selectedDeviceId;
   VerifiedSession? _verifiedSession;
+  String? _lastConnectionError;
   bool _isConnecting = false;
   bool _showNearbyAndQr = false;
   bool _isDropzoneActive = false;
@@ -59,6 +60,7 @@ class SendController extends ChangeNotifier {
       List<PeerDevice>.unmodifiable(_nearbyDevices);
   String? get selectedDeviceId => _selectedDeviceId;
   VerifiedSession? get verifiedSession => _verifiedSession;
+  String? get lastConnectionError => _lastConnectionError;
   bool get isConnecting => _isConnecting;
   bool get isSessionVerified =>
       _verifiedSession != null && !_verifiedSession!.isClosed;
@@ -159,7 +161,7 @@ class SendController extends ChangeNotifier {
       );
       _verifiedSession = session;
       _selectedDeviceId = session.peerId;
-      await _engine.discovery.stopDiscovery();
+      await _engine.discovery.stopDiscovery(releaseWifiBinding: false);
       _isConnecting = false;
       notifyListeners();
       return true;
@@ -264,12 +266,33 @@ class SendController extends ChangeNotifier {
     }
     _selectedDeviceId = deviceId;
     _verifiedSession = null;
+    _lastConnectionError = null;
     _isConnecting = true;
     notifyListeners();
 
-    final peer = _resolveDiscoveredPeer(deviceId);
+    var peer = _resolveDiscoveredPeer(deviceId);
+    if (peer == null) {
+      final savedEndpoint = _settings.endpointForDevice(deviceId);
+      final savedDevice = _settings.savedDevices
+          .where((d) => d.id == deviceId)
+          .firstOrNull;
+      if (savedEndpoint != null) {
+        peer = DiscoveredPeer(
+          deviceId: deviceId,
+          name: savedDevice?.name ?? 'Saved Device',
+          platform: savedDevice?.platform ?? DevicePlatform.android,
+          supports5Ghz: true,
+          discoveredViaBle: false,
+          hostIp: savedEndpoint.hostIp,
+          tcpPort: savedEndpoint.tcpPort,
+          fingerprint: _settings.fingerprintForDevice(deviceId) ?? deviceId,
+        );
+      }
+    }
+
     if (peer == null) {
       _isConnecting = false;
+      _lastConnectionError = 'No recent IP address saved for this device yet. Tap Refresh or pair via QR.';
       notifyListeners();
       return false;
     }
@@ -282,12 +305,20 @@ class SendController extends ChangeNotifier {
             _settings.fingerprintForDevice(deviceId) ?? peer.fingerprint,
       );
       _verifiedSession = session;
-      await _engine.discovery.stopDiscovery();
+      if (session.remoteHostIp != null) {
+        await _settings.updateSavedPeerEndpoint(
+          peerIdOrFingerprint: session.peerId,
+          hostIp: session.remoteHostIp!,
+          tcpPort: peer.tcpPort ?? 48290,
+        );
+      }
+      await _engine.discovery.stopDiscovery(releaseWifiBinding: false);
       _isConnecting = false;
       notifyListeners();
       return true;
-    } catch (_) {
+    } catch (e) {
       _isConnecting = false;
+      _lastConnectionError = e is ConnectionFailure ? e.message : e.toString();
       notifyListeners();
       return false;
     }
@@ -314,7 +345,7 @@ class SendController extends ChangeNotifier {
       );
       _verifiedSession = session;
       _selectedDeviceId = session.peerId;
-      await _engine.discovery.stopDiscovery();
+      await _engine.discovery.stopDiscovery(releaseWifiBinding: false);
       _isConnecting = false;
       notifyListeners();
       return true;
@@ -409,6 +440,16 @@ class SendController extends ChangeNotifier {
     for (final peer in peers) {
       final id = peer.fingerprint ?? peer.deviceId;
       _discoveredById[id] = peer;
+      if (peer.hostIp != null) {
+        unawaited(
+          _settings.updateSavedPeerEndpoint(
+            peerIdOrFingerprint: id,
+            hostIp: peer.hostIp!,
+            tcpPort: peer.tcpPort ?? 48290,
+          ),
+        );
+      }
+      final bleOnly = peer.hostIp == null && peer.discoveredViaBle;
       _nearbyDevices.add(
         PeerDevice(
           id: id,
@@ -416,10 +457,17 @@ class SendController extends ChangeNotifier {
           platform: peer.platform,
           availability: peer.isOnSameNetwork
               ? DeviceAvailability.sameNetwork
+              : bleOnly
+              ? DeviceAvailability.bluetoothNearby
               : DeviceAvailability.ready,
           statusSubtitle: peer.isOnSameNetwork
               ? 'Same Wi-Fi \u2022 ${peer.hostIp}'
-              : 'Nearby BLE \u2022 ${peer.supports5Ghz ? '5 GHz' : '2.4 GHz'}',
+              : bleOnly
+              ? 'Bluetooth Nearby (Tap to Pair via QR)'
+              : 'Nearby \u2022 ${peer.supports5Ghz ? '5 GHz' : '2.4 GHz'}',
+          isBleOnly: bleOnly,
+          lastHostIp: peer.hostIp,
+          lastTcpPort: peer.tcpPort,
         ),
       );
     }

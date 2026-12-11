@@ -191,8 +191,15 @@ class _NearbySendersCard extends StatelessWidget {
               if (i > 0) const SizedBox(height: 10),
               DeviceRowTile(
                 device: devices[i],
-                badgeLabel: 'Ready',
-                badgeTone: StatusPillTone.positive,
+                badgeLabel: devices[i].isBleOnly
+                    ? 'Bluetooth Nearby (Tap to Pair via QR)'
+                    : devices[i].availability.label,
+                badgeTone: devices[i].isBleOnly
+                    ? StatusPillTone.warning
+                    : StatusPillTone.positive,
+                onTap: devices[i].isBleOnly
+                    ? () => QrPairingModal.show(context, initialTab: 0)
+                    : null,
               ),
             ],
           const SizedBox(height: 12),

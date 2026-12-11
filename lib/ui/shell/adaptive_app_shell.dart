@@ -201,6 +201,7 @@ class _AdaptiveAppShellState extends State<AdaptiveAppShell> {
           canRetry: failure.canRetry,
           canFallbackToQr: failure.canFallbackToQr,
           canFallbackTo24Ghz: failure.canFallbackTo24Ghz,
+          requiresLocation: failure.requiresLocation,
         );
         _errorDialogOpen = false;
       });

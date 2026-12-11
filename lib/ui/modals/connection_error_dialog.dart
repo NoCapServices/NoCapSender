@@ -15,12 +15,14 @@ class ConnectionErrorDialog extends StatelessWidget {
     this.canRetry = true,
     this.canFallbackToQr = true,
     this.canFallbackTo24Ghz = true,
+    this.requiresLocation = false,
   });
 
   final String reason;
   final bool canRetry;
   final bool canFallbackToQr;
   final bool canFallbackTo24Ghz;
+  final bool requiresLocation;
 
   static Future<String?> show(
     BuildContext context, {
@@ -28,6 +30,7 @@ class ConnectionErrorDialog extends StatelessWidget {
     bool canRetry = true,
     bool canFallbackToQr = true,
     bool canFallbackTo24Ghz = true,
+    bool requiresLocation = false,
   }) {
     return showDialog<String>(
       context: context,
@@ -36,6 +39,7 @@ class ConnectionErrorDialog extends StatelessWidget {
         canRetry: canRetry,
         canFallbackToQr: canFallbackToQr,
         canFallbackTo24Ghz: canFallbackTo24Ghz,
+        requiresLocation: requiresLocation,
       ),
     );
   }
@@ -110,6 +114,16 @@ class ConnectionErrorDialog extends StatelessWidget {
                   icon: const Icon(LucideIcons.refreshCw, size: 16),
                   label: const Text('Retry'),
                 ),
+              if (requiresLocation) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    context.read<SettingsController>().openLocationSettings();
+                  },
+                  icon: const Icon(LucideIcons.mapPin, size: 16),
+                  label: const Text('Open Location Settings'),
+                ),
+              ],
               if (canFallbackToQr) ...[
                 const SizedBox(height: 10),
                 OutlinedButton.icon(
@@ -119,6 +133,18 @@ class ConnectionErrorDialog extends StatelessWidget {
                   },
                   icon: const Icon(LucideIcons.qrCode, size: 16),
                   label: const Text('Connect via QR'),
+                ),
+              ],
+              if (canFallbackTo24Ghz) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    context
+                        .read<SettingsController>()
+                        .openMobileHotspotSettings();
+                  },
+                  icon: const Icon(LucideIcons.wifi, size: 16),
+                  label: const Text('Open Hotspot Settings'),
                 ),
               ],
               if (canFallbackTo24Ghz) ...[

@@ -95,7 +95,7 @@ class TextController extends ChangeNotifier {
         availability: DeviceAvailability.connected,
         statusSubtitle: 'Encrypted ChaCha20-Poly1305 link',
       );
-      await _engine.discovery.stopDiscovery();
+      await _engine.discovery.stopDiscovery(releaseWifiBinding: false);
       _isConnecting = false;
       notifyListeners();
       return true;
@@ -124,7 +124,7 @@ class TextController extends ChangeNotifier {
         availability: DeviceAvailability.connected,
         statusSubtitle: 'QR Verified \u2022 ${payload.band}',
       );
-      await _engine.discovery.stopDiscovery();
+      await _engine.discovery.stopDiscovery(releaseWifiBinding: false);
       _isConnecting = false;
       notifyListeners();
       return true;

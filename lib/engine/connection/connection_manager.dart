@@ -29,6 +29,7 @@ class ConnectionFailure implements Exception {
     this.canRetry = true,
     this.canFallbackToQr = true,
     this.canFallbackTo24Ghz = true,
+    this.requiresLocation = false,
   });
 
   final String code;
@@ -36,6 +37,7 @@ class ConnectionFailure implements Exception {
   final bool canRetry;
   final bool canFallbackToQr;
   final bool canFallbackTo24Ghz;
+  final bool requiresLocation;
 
   @override
   String toString() => 'ConnectionFailure($code): $message';
@@ -72,6 +74,7 @@ class VerifiedSession {
     required this._socket,
     required Stream<Uint8List> rawStream,
     Uint8List? initialRemainder,
+    this.remoteHostIp,
   }) : _codec = EncryptedFrameCodec(keys) {
     _setupReader(rawStream, initialRemainder);
   }
@@ -81,6 +84,7 @@ class VerifiedSession {
   final LinkNegotiationPath linkPath;
   final ZeroizableSessionKeys keys;
   final Socket _socket;
+  final String? remoteHostIp;
   final EncryptedFrameCodec _codec;
   late final EncryptedFrameStreamReader _reader;
 
@@ -385,6 +389,7 @@ class ConnectionManager {
         socket: socket,
         rawStream: handoff.stream,
         initialRemainder: handoff.remainder,
+        remoteHostIp: peerAddr,
       );
       _registerSession(session);
       _statusController.add(
@@ -468,7 +473,24 @@ class ConnectionManager {
       }
     }
 
-    // 3. Wi-Fi Direct P2P if peer supports it.
+    // 3. BLE-only peer without IP / P2P address requires QR pairing or shared Wi-Fi.
+    if (peer.hostIp == null &&
+        (peer.p2pAddress == null || peer.p2pAddress!.isEmpty)) {
+      final failure = ConnectionFailure(
+        code: 'BLE_REQUIRES_QR',
+        message:
+            '${peer.name} was detected via Bluetooth only without a Wi-Fi IP. '
+            'Connect both devices to the same Wi-Fi/Hotspot or pair via QR.',
+        canRetry: false,
+        canFallbackToQr: true,
+        canFallbackTo24Ghz: false,
+        requiresLocation: !radio.locationEnabled,
+      );
+      _emitFailure(failure);
+      throw failure;
+    }
+
+    // 4. Wi-Fi Direct P2P if peer supports it.
     if (peer.p2pAddress != null && peer.p2pAddress!.isNotEmpty) {
       final p2pOk = await _platformBridge.connectWifiDirectPeer(
         peerAddress: peer.p2pAddress!,
@@ -487,7 +509,20 @@ class ConnectionManager {
       }
     }
 
-    // 4. Automatic Temporary Hotspot negotiation (5 GHz preferred -> 2.4 GHz fallback).
+    // 5. Automatic Temporary Hotspot negotiation (5 GHz preferred -> 2.4 GHz fallback).
+    if (!radio.locationEnabled) {
+      const failure = ConnectionFailure(
+        code: 'LOCATION_DISABLED',
+        message: 'Android Location Services must be turned on for direct Wi-Fi Hotspot/BLE discovery on Android 12 and below.',
+        canRetry: true,
+        canFallbackToQr: true,
+        canFallbackTo24Ghz: false,
+        requiresLocation: true,
+      );
+      _emitFailure(failure);
+      throw failure;
+    }
+
     final want5Ghz =
         preferredBand != HotspotBand.ghz24 &&
         radio.supports5Ghz &&
@@ -596,6 +631,7 @@ class ConnectionManager {
         socket: socket,
         rawStream: handoff.stream,
         initialRemainder: handoff.remainder,
+        remoteHostIp: hostIp,
       );
       _registerSession(session);
       _statusController.add(
@@ -622,6 +658,9 @@ class ConnectionManager {
     _activeSessions[session.peerId] = session;
     session.onClosed.first.then((_) {
       _activeSessions.remove(session.peerId);
+      if (_activeSessions.isEmpty) {
+        unawaited(_platformBridge.bindToLocalWifiNetwork(false));
+      }
     });
   }
 
